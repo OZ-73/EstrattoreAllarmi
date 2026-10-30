@@ -18,7 +18,7 @@ except ImportError:          # avvio diretto (python app.py)
     import report
     import zap21_alarms
 
-VERSIONE = '1.0'
+VERSIONE = "1"
 TITOLO = 'Estrattore Allarmi TIA Portal'
 
 

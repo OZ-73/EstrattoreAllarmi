@@ -1,11 +1,11 @@
 # Crea EstrattoreAllarmi.exe su un computer Windows di GitHub a ogni modifica del codice.
-# Il file si scarica da: Actions -> ultima esecuzione -> Artifacts (oppure dalla pagina Releases per le versioni "v...").
+# Ogni versione riuscita viene pubblicata nella pagina Releases del repository (link fisso all'ultima:
+# https://github.com/OZ-73/EstrattoreAllarmi/releases/latest/download/EstrattoreAllarmi.exe).
 name: Crea exe
 
 on:
   push:
     branches: [main]
-    tags: ['v*']
   workflow_dispatch:
 
 permissions:
@@ -15,9 +15,9 @@ jobs:
   build:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
@@ -32,13 +32,16 @@ jobs:
       - name: Crea l'exe
         run: pyinstaller --onefile --windowed --name EstrattoreAllarmi --collect-submodules estrattore avvia.py
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v5
         with:
           name: EstrattoreAllarmi
           path: dist/EstrattoreAllarmi.exe
 
       - name: Pubblica la versione
-        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
+          tag_name: v1.${{ github.run_number }}
+          name: Versione 1.${{ github.run_number }}
+          body: ${{ github.event.head_commit.message }}
+          make_latest: true
           files: dist/EstrattoreAllarmi.exe
