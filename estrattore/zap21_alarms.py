@@ -1,0 +1,4274 @@
+#!/usr/bin/env python3
+"""zap21_alarms.py - estrae gli allarmi di programma (Program_Alarm) da un archivio TIA Portal .zap21
+
+Uso:  python zap21_alarms.py progetto.zap21 [-o uscita.json]
+
+Legge direttamente System/PEData.plf dallo ZIP (nessun Openness).
+Perimetro: allarmi di programma; allarmi di sistema esclusi.
+"""
+import argparse
+import json
+import bisect
+import os
+import re
+import struct
+import sys
+import zipfile
+import zlib
+from xml.etree import ElementTree as ET
+
+PLF = 'System/PEData.plf'
+
+# Classi di messaggio standard (uguali in tutti i progetti): sigla -> (nome, con conferma, priorita')
+LCID_NAMES = {0x407: 'de-DE', 0x410: 'it-IT', 0x409: 'en-US', 0x80a: 'es-MX', 0x40a: 'es-ES', 0x415: 'pl-PL', 0x407: 'de-DE',
+              0x40c: 'fr-FR', 0x809: 'en-GB', 0x816: 'pt-PT', 0x416: 'pt-BR', 0x804: 'zh-CN', 0x419: 'ru-RU'}
+STD_CLASSES = {
+    'A':  ('Acknowledgement', True, 0),
+    'NA': ('No Acknowledgement', False, 0),
+    'DR': ('Drive', False, 1),
+    'AL': ('Allarmi', False, 1),
+    'W':  ('Anomalie', False, 0),
+    'GR': ('Allarmi Gravi', False, 2),
+    'EM': ('Allarmi di Emergenza', False, 3),
+    'EE': ('Allarmi da Confermare', True, 4),
+    'MP': ('Manutenzione Predittiva', False, 0),
+    'EO': ('Errore Operativo', False, 1),
+    'MA': ('Manutenzione', False, 0),
+}
+
+GRAPH_ALARMS = {'IL_ALARM_INST', 'SUP_ALARM_INST', 'STEP_TIME_ALARM_INST', 'WARNING_ALARM_INST',
+                'ERROR_ALARM_INST', 'OPERATOR_ALARM_INST'}
+U16 = struct.Struct('<H')
+U32 = struct.Struct('<I')
+
+
+def load_plf(path):
+    with zipfile.ZipFile(path) as z:
+        return z.read(PLF)
+
+
+ZRE = re.compile(rb'\x78[\x01\x5e\x9c\xda]')
+
+
+def _zchunk(d, o):
+    try:
+        do = zlib.decompressobj()
+        r = do.decompress(d[o:o + 40000])
+    except Exception:
+        return None
+    if not do.eof:
+        return None
+    return r, len(d[o:o + 40000]) - len(do.unused_data)
+
+
+ZERO_RE = re.compile(rb'\x00{256,}')
+
+
+def _trim(b):
+    """i lunghi tratti di zeri (riempimento delle pagine) sono ridotti: non servono e occupano GB"""
+    return ZERO_RE.sub(b'\x00' * 32, b)
+
+
+KEEP_MARKS = (b'IdentXmlPart', b'FlgNet', b'SCLSource', b'ProjectText', b'InstanceAlarm', b'TypeAlarm',
+              b'Range ', b'TextListTextCategoryData', b'\x03FB', b'\x03DB', b'\x03OB', b'\x03FC', b'OB.Program',
+              b'\x04\x22\x22\x00\x02\x12\x22\x00',
+              # lingue del progetto: oggetti cultura, record del progetto e della biblioteca di progetto
+              b'T\x00\x02\x00\x25\x20\x01\x00\x08\x10\x01\x00', b'\x0bProjectLib',
+              b'\x40\x20\x01\x00\x09\x10\x01\x00')
+OPEN_CLOSE = ((b'<FlgNet', b'</FlgNet>'), (b'<IdentXmlPart', b'</IdentXmlPart>'),
+              (b'<SCLSource', b'</SCLSource>'), (b'<ProjectText', b'</ProjectText>'))
+
+
+def _unclosed(r):
+    return any(r.rfind(o) > r.rfind(c) for o, c in OPEN_CLOSE)
+
+
+def expand(d, skip_over=200000):
+    """Flusso logico: ogni blocco zlib e' sostituito dal suo contenuto decompresso.
+    - il flusso iniziale da ~1,7 MB, identico in tutti i progetti, viene scartato;
+    - i blocchi da 4 KB senza nulla di interessante (nei progetti grandi sono centinaia di migliaia,
+      GB di dati dei dispositivi/HMI) vengono scartati; si tengono quelli con i marcatori
+      e quelli che continuano un documento XML rimasto aperto."""
+    out = bytearray()
+    pos = 0
+    prev_open = False
+    prev_full = False
+    prev_end = -10
+    for m in ZRE.finditer(d):
+        o = m.start()
+        if o < pos:
+            continue
+        z = _zchunk(d, o)
+        if not z:
+            continue
+        r, c = z
+        if o + c > len(d):
+            continue
+        keep = len(r) <= skip_over and (
+            any(k in r for k in KEEP_MARKS) or (prev_open and o - prev_end <= 700))
+        joined = prev_full and o - prev_end <= 2      # pezzo consecutivo: i 2 byte di separazione si scartano
+        # documento > 128 KB: continua nel record successivo (ID+1); l'intestazione di record in mezzo si scarta
+        if (not joined and keep and prev_open and o - prev_end <= 700
+                and b'\x13\x00\x07\x00' in d[pos:o]):
+            joined = True
+        if not joined:
+            out += _trim(d[pos:o])
+        if keep:
+            out += _trim(r)
+        prev_open = keep and (_unclosed(r) or (prev_open and not any(c in r for _, c in OPEN_CLOSE)))
+        prev_full = len(r) == 4096
+        prev_end = o + c
+        pos = o + c
+    out += _trim(d[pos:])
+    return bytes(out)
+
+
+# --------------------------------------------------------------------------- record allarme
+RE_REF = re.compile(rb'(.)\x20([\x01\x40])\x00(.)\x10([\x40\x22\x01\x02\x10])\x00(....)\x00\x00\x00\x00', re.S)
+
+
+def refs_in(d, a, b):
+    """riferimenti a oggetto <t> 20 .. 00 <t2> 10 .. 00 <id16> nell'intervallo."""
+    return [(m.group(1)[0], m.group(3)[0], U32.unpack(m.group(5))[0], m.start() + a)
+            for m in RE_REF.finditer(d[a:b])]
+
+
+def parse_alarm_records(d, kind):
+    """kind = 'InstanceAlarm' | 'TypeAlarm'"""
+    tag = bytes([len(kind) + 1]) + kind.encode()
+    out = []
+    starts = [m.start() for m in re.finditer(re.escape(tag), d)]
+    for i, o in enumerate(starts):
+        p = o + len(tag)
+        n = d[p]
+        if not 2 <= n <= 120:
+            continue
+        raw = d[p + 1:p + n]
+        if not all(32 <= c < 127 for c in raw):
+            continue
+        name = raw.decode()
+        end_name = p + n
+        nxt = starts[i + 1] if i + 1 < len(starts) else end_name + 1500
+        out.append(dict(name=name, off=o, end_name=end_name, end=min(nxt, end_name + 1500)))
+    return out
+
+
+def parse_instances(d):
+    res = []
+    # il record finisce dove inizia il record di allarme successivo (istanza o tipo)
+    bounds = sorted(m.start() for m in re.finditer(rb'\x0eInstanceAlarm|\x0aTypeAlarm', d))
+    for r in parse_alarm_records(d, 'InstanceAlarm'):
+        a = r['end_name']
+        j = bisect.bisect_right(bounds, r['off'])
+        if j < len(bounds):
+            r['end'] = min(r['end'], bounds[j])
+        rf = refs_in(d, a, r['end'])
+        # primo riferimento tipo 02/22: oggetto "gruppo" = DB di istanza
+        gref = next((x for x in rf if x[0] == 5 and x[1] in (2, 0x14)), None)
+        grp = gref[2] if gref else None
+        techobj = bool(gref and gref[1] == 0x14)    # allarme di un oggetto tecnologico (asse, ...): fuori perimetro
+        typ = next((x[2] for x in rf if x[0] == 0x1b), None)
+        vals = [x[2] for x in rf if x[0] == 1 and x[1] == 8][:11]
+        if grp is None or typ is None or not vals:
+            continue           # non e' un record istanza completo
+        mm = re.search(rb'\x3f\x00\x00\x00(....)\x03\x00\x00\x00', d[a:r['end']], re.S)
+        number = U32.unpack(mm.group(1))[0] if mm else None
+        cls = next((x[2] for x in rf if x[0] == 3 and x[1] == 3), None)   # classe impostata sull'istanza
+        cont = next((x[2] for x in refs_in(d, r['off'], r['off'] + 400) if x[0] == 3 and x[1] == 0x1c), None)  # software della CPU
+        res.append(dict(name=r['name'], off=r['off'], number=number, group=grp, type_obj=typ,
+                        inst_obj=vals[0] - 1, value_ids=vals, class_obj=cls, techobj=techobj, cpu_obj=cont))
+    return res
+
+
+OWN_HDR_RE = re.compile(rb'\x0c\x10\x40\x00(....)\x00{4}', re.S)
+
+
+def parse_types(d):
+    """Tipi di allarme. ID dell'oggetto tipo = intestazione dell'oggetto subito prima del record
+    (`.. 0c 10 40 00 <id32> 00*4`); in mancanza, primo valore associato − 1 (vecchia regola).
+    La classe (`03 20 40 00 03 10 40 00 <id>`) si cerca in tutto il record, fino al record di allarme successivo."""
+    res = []
+    starts = sorted(m.start() for m in re.finditer(rb'\x0eInstanceAlarm|\x0aTypeAlarm', d))
+    for r in parse_alarm_records(d, 'TypeAlarm'):
+        a = r['end_name']
+        j = bisect.bisect_right(starts, r['off'])
+        end = min(starts[j] if j < len(starts) else len(d), r['off'] + 30000)
+        rf = refs_in(d, a, end)
+        cls = next((x[2] for x in rf if x[0] == 3 and x[1] == 3), None)
+        vals = [x[2] for x in refs_in(d, a, r['end']) if x[0] == 1 and x[1] == 8][:11]
+        insts = [x[2] for x in rf if x[0] == 0x1c]
+        ms = list(OWN_HDR_RE.finditer(d, max(0, r['off'] - 220), r['off']))
+        tobj = U32.unpack(ms[-1].group(1))[0] if ms else (vals[0] - 1 if vals else None)
+        if tobj is None:
+            continue
+        res.append(dict(name=r['name'], off=r['off'], class_obj=cls, type_obj=tobj,
+                        value_ids=vals, instance_objs=insts))
+    return res
+
+
+# --------------------------------------------------------------------------- DB, classi
+def parse_dbs(d):
+    """DB: <id oggetto> ... 01 01 03 'DB' ... <nome>. Ritorna {id_oggetto: nome}.
+    Il nome segue subito il tipo (DB di istanza) oppure dopo ~60 byte di intestazione (DB di unita')."""
+    dbs = {}
+    name_re = re.compile(rb'([\x04-\x50])([A-Za-z_][A-Za-z0-9_\.]*)')
+    for m in re.finditer(rb'\x01\x01\x03DB', d):
+        seg = d[m.end():m.end() + 140]
+        nm = None
+        for k in name_re.finditer(seg):
+            if len(k.group(2)) == k.group(1)[0] - 1 and len(k.group(2)) >= 3:
+                nm = k.group(2).decode()
+                break
+        if not nm:
+            continue
+        lo = max(0, m.start() - 1500)
+        ids = [U32.unpack(x.group(1))[0] for x in
+               re.finditer(rb'[\x02\x14]\x10\x22\x00(....)\x00{4}', d[lo:m.start()], re.S)]
+        ids = [i for i in ids if i > 0x20]
+        if ids:
+            dbs.setdefault(ids[-1], nm)
+    # DB globali con nome davanti al record: <nome>T 00 04 00 ... 02 10 22 00 <id>
+    bive = {x.group(1) for x in re.finditer(rb'BIVE:([A-Za-z_][A-Za-z0-9_\.]*)/[0-9a-f]{8}-', d)}
+    have = set(dbs.values())
+    for nm in bive:
+        if nm.decode() in have:
+            continue
+        pat = re.compile(re.escape(bytes([len(nm) + 1]) + nm) + rb'T\x00\x04\x00')
+        for m in pat.finditer(d):
+            mm = re.search(rb'[\x02\x14]\x10\x22\x00(....)\x00{4}', d[m.end():m.end() + 160], re.S)
+            if mm:
+                dbs.setdefault(U32.unpack(mm.group(1))[0], nm.decode())
+                break
+    return dbs
+
+
+def parse_classes(d):
+    """{id oggetto: (nome interno/sigla)}"""
+    cls = {}
+    pat = re.compile(rb'\x01([\x02-\x40])([\x20-\x7e]{1,63})\x54\x00\x03\x00.\x20\x40\x00\x03\x10\x40\x00(....)', re.S)
+    for m in pat.finditer(d):
+        if len(m.group(2)) == m.group(1)[0] - 1:
+            cls[U32.unpack(m.group(3))[0]] = m.group(2).decode()
+    return cls
+
+
+# --------------------------------------------------------------------------- testi
+XML_RE = re.compile(rb'<\?xml version="1\.0" encoding="utf-16"\?><ProjectText.*?</ProjectText>', re.S)
+OWN_RE = re.compile(rb'\x54\x00\x04\x00\x02\x20\x40\x00\x0c\x10\x40\x00(....)\x00{4}', re.S)
+
+
+def parse_projecttext(xml):
+    root = ET.fromstring(xml.decode('utf-8', 'replace').replace('encoding="utf-16"', 'encoding="utf-8"'))
+    ns = '{http://www.siemens.com/Industry/2009/10/01/Automation/FormattedText}'
+    p = root.find('.//%sp' % ns)
+    parts, fields = [], {}
+    if p is not None:
+        if p.text:
+            parts.append(p.text)
+        for f in p:
+            if f.tag == ns + 'field':
+                parts.append('{%s}' % f.get('ref'))
+            if f.tail:
+                parts.append(f.tail)
+    for fi in root.iter(ns + 'fieldinfo'):
+        info = dict(domain=fi.get('domaintype'))
+        sd = fi.find('.//%ssd' % ns)
+        if sd is None:
+            sd = fi.find('.//sd')
+        if sd is not None:
+            info['sd'] = int(sd.text)
+        tl = fi.find('.//%stextlist' % ns)
+        if tl is None:
+            tl = fi.find('.//textlist')
+        if tl is not None:
+            info['textlist'] = tl.findtext('name') or tl.findtext(ns + 'name')
+            raw = tl.findtext('id') or tl.findtext(ns + 'id') or ''
+            mm = re.search(r'-(\d+)\}', raw)
+            info['textlist_id'] = int(mm.group(1)) if mm else None
+        kw = fi.find('.//%skeyword' % ns)
+        if kw is None:
+            kw = fi.find('.//keyword')
+        if kw is not None:
+            info['keyword'] = kw.text
+        ty = fi.find('.//%stype' % ns)
+        if ty is None:
+            ty = fi.find('.//type')
+        if ty is not None:
+            info['format'] = ty.text
+        for tag_ in ('precision', 'length'):
+            el_ = fi.find('.//%s%s' % (ns, tag_))
+            if el_ is None:
+                el_ = fi.find('.//' + tag_)
+            if el_ is not None and (el_.text or '').lstrip('-').isdigit():
+                info[tag_] = int(el_.text)
+        fields[fi.get('name')] = info
+    return ''.join(parts), fields
+
+
+LCID_SET = None   # inizializzato dopo KNOWN_LCIDS
+NUM_RE = re.compile(rb'([\x01-\x10])\x00\x00\x00', re.S)
+
+
+def lang_structs(blk):
+    """Strutture di testo per lingua: <n32> <n LCID16> <n offset32> {len32 + dati}*n.
+    Ritorna [(pos, {lcid: bytes})]. LCID 0xFFFF = forma neutra (solo campi), non e' una lingua."""
+    out = []
+    for m in NUM_RE.finditer(blk):
+        n = m.group(1)[0]
+        p = m.end()
+        if p + 6 * n + 4 > len(blk):
+            continue
+        lc = [U16.unpack_from(blk, p + 2 * i)[0] for i in range(n)]
+        if any(l not in LCID_SET for l in lc):
+            continue
+        q = p + 6 * n
+        tx = {}
+        for l in lc:
+            ln = struct.unpack_from('<i', blk, q)[0]
+            if not 0 <= ln < 60000 or q + 4 + ln > len(blk):
+                tx = None
+                break
+            tx[l] = blk[q + 4:q + 4 + ln]
+            q += 4 + ln
+        if tx:
+            out.append((m.start(), tx))
+    return out
+
+
+def parse_texts_lang(d):
+    """{id oggetto (tipo o istanza): {lcid: (template, campi)}} dal primo blocco testi del proprietario.
+    Per i tipi e' il testo dell'allarme; per le istanze c'e' solo se il testo e' stato modificato
+    nell'istanza (lucchetto aperto). Preferisce la forma XML (con i campi), altrimenti il testo semplice."""
+    owners = list(OWN_RE.finditer(d))
+    res = {}
+    for i, m in enumerate(owners):
+        tid = U32.unpack(m.group(1))[0]
+        if tid in res:
+            continue
+        end = owners[i + 1].start() if i + 1 < len(owners) else m.end() + 6000
+        blk = d[m.start():min(end, m.start() + 40000)]
+        xml, plain = {}, {}
+        for _, tx in lang_structs(blk):
+            for l, b in tx.items():
+                if l == 0xffff:
+                    continue
+                if b.startswith(b'<?xml'):
+                    xml.setdefault(l, b)
+                elif b:
+                    plain.setdefault(l, b)
+        by = {}
+        for l, b in xml.items():
+            try:
+                by[l] = parse_projecttext(b)
+            except ET.ParseError:
+                pass
+        for l, b in plain.items():
+            if l not in by:
+                by[l] = (b.decode('utf-8', 'replace'), {})
+        res[tid] = by
+    return res
+
+
+def parse_texts(d):
+    """{id oggetto tipo allarme: (template, campi)} - primo blocco proprietario con testo"""
+    owners = list(OWN_RE.finditer(d))
+    res = {}
+    for i, m in enumerate(owners):
+        tid = U32.unpack(m.group(1))[0]
+        if tid in res:
+            continue
+        end = owners[i + 1].start() if i + 1 < len(owners) else m.end() + 3000
+        blk = d[m.start():min(end, m.start() + 3000)]
+        x = XML_RE.search(blk)
+        if x:
+            res[tid] = parse_projecttext(x.group())
+            continue
+        pl = re.search(rb'(?<=[\x00])([\x00]{3})', blk)  # testo semplice: len32 + stringa
+        for mm in re.finditer(rb'([\x01-\x7f])\x00\x00\x00([\x20-\x7e\xc0-\xff]{1,127})', blk):
+            if len(mm.group(2)) == mm.group(1)[0]:
+                res[tid] = (mm.group(2).decode('latin1'), {})
+                break
+    return res
+
+
+# --------------------------------------------------------------------------- elenchi di testo
+KNOWN_LCIDS = {0x410, 0x409, 0x80a, 0x40a, 0x415, 0x407, 0x40c, 0x809, 0x816, 0x416, 0x804, 0x419, 0x406, 0x413, 0x41f}
+LCID_SET = KNOWN_LCIDS | {0xffff}
+LIST_HDR = re.compile(rb'Range ([^\x00]{0,40}?)T\x00\x03\x00\x04\xa2\x02\x00\x6a\x10\x02\x00(....)\x00{4}', re.S)
+LIST_ENTRY = re.compile(rb'(....)(....)\x10\x00\x00\x00.{4,24}?\xff\xff\xff\xff(....)', re.S)
+
+
+def parse_textlists(E):
+    """{id elenco: [(min, max, testo, {lcid: testo})]}.
+    Ogni voce ha un blocco testi: ff ff ff ff <n> <n LCID da 2 byte> <n offset da 4 byte> poi, per lingua, len32+testo
+    UTF-8, preceduto da `min32 max32 10 00 00 00`. Il riferimento all'elenco (`04 a2 02 00 6a 10 02 00 <id>`)
+    segue il testo (oppure, se manca, lo precede)."""
+    par = re.compile(rb'\x04\xa2\x02\x00\x6a\x10\x02\x00(....)\x00{4}', re.S)
+    pars = [(m.start(), U32.unpack(m.group(1))[0]) for m in par.finditer(E)]
+    ps = [p for p, _ in pars]
+    hdrs = [(m.start(), U32.unpack(m.group(2))[0], m.group(1)) for m in LIST_HDR.finditer(E)]
+    hs = [h[0] for h in hdrs]
+    lists, seen, suspects = {}, set(), {}
+    for k in LIST_ENTRY.finditer(E):
+        n = struct.unpack('<i', k.group(3))[0]
+        if not 1 <= n <= 16:
+            continue
+        p = k.end()
+        if p + 6 * n + 4 > len(E):
+            continue
+        lcids = [U16.unpack(E[p + 2 * i:p + 2 * i + 2])[0] for i in range(n)]
+        if any(l not in KNOWN_LCIDS for l in lcids):
+            continue
+        q = p + 6 * n
+        texts = {}
+        for lc in lcids:
+            ln = struct.unpack('<i', E[q:q + 4])[0]
+            if not 0 <= ln < 2000:
+                texts = None
+                break
+            texts[lc] = E[q + 4:q + 4 + ln].decode('utf-8', 'replace')
+            q += 4 + ln
+        if not texts:
+            continue
+        # elenco = riferimento nell'intestazione della voce ("Range N" T 00 03 00 04 a2 02 00 6a 10 02 00 <id>),
+        # che precede il blocco testi; in mancanza, il riferimento piu' vicino (vecchia regola)
+        mn = struct.unpack('<i', k.group(1))[0]
+        j = bisect.bisect_right(hs, k.start()) - 1
+        lid = None
+        hdr_range = None
+        mx_ = struct.unpack('<i', k.group(2))[0]
+        suspect = None
+        if j >= 0 and k.start() - hdrs[j][0] < 700 and mx_ != mn:
+            nums = [int(x) for x in re.findall(rb'-?\d+', hdrs[j][2])]
+            if len(nums) == 1:
+                suspect = nums[0]       # valore dell'intestazione subito prima (da usare solo se manca nell'elenco)
+        # di norma l'intestazione "Range N" segue subito il blocco testi della sua voce
+        i_ = bisect.bisect_left(hs, q)
+        if i_ < len(hdrs) and hdrs[i_][0] - q < 300 and re.match(rb'-?%d(?!\d)' % mn, hdrs[i_][2].strip()):
+            lid = hdrs[i_][1]
+        while lid is None and j >= 0 and k.start() - hdrs[j][0] < 5000:
+            if re.match(rb'-?%d(?!\d)' % mn, hdrs[j][2].strip()):
+                lid = hdrs[j][1]
+                break
+            j -= 1
+        if lid is None:
+            i = bisect.bisect_left(ps, q)
+            if i < len(pars) and pars[i][0] - q < 600:
+                lid = pars[i][1]
+            elif i > 0 and k.start() - pars[i - 1][0] < 600:
+                lid = pars[i - 1][1]
+            else:
+                continue
+        mn, mx = struct.unpack('<i', k.group(1))[0], struct.unpack('<i', k.group(2))[0]
+        if hdr_range:
+            mn, mx = hdr_range
+        key = (lid, mn, mx, texts[lcids[0]])
+        if key in seen:
+            continue
+        seen.add(key)
+        lists.setdefault(lid, []).append((mn, mx, texts[lcids[0]], texts))
+        if suspect is not None:
+            suspects[(lid, mn, mx, texts[lcids[0]])] = suspect
+    # voci con intervallo sospetto (byte letti male, es. 'Vasca 16' come 0..78) in un elenco di valori singoli:
+    # si usa il valore dell'intestazione solo se quel valore manca nell'elenco
+    for lid, v in lists.items():
+        singles = {e[0] for e in v if e[0] == e[1]}
+        for n_, e in enumerate(v):
+            x = suspects.get((lid, e[0], e[1], e[2]))
+            if x is not None and e[0] != e[1] and x not in singles:
+                v[n_] = (x, x, e[2], e[3])
+                singles.add(x)
+    return lists
+
+
+# Servizi (contapezzi, cronometri, contaore): l'allarme Servizi_PA_<x>[n] e' usato se nel programma qualcosa scrive
+# il bit di comando dell'elemento n (regola di Oscar): .Inc per i contapezzi, .Start per cronometri e contaore.
+SERVIZI_RULES = (('ContaP', 'Contapezzi', 'Inc'), ('ContaO', 'Contaore', 'Start'), ('Crono', 'Cronometro', 'Start'))
+
+
+def servizi_used(groups):
+    """{(db, array, membro): {indici scritti}} dalle scritture globali (bobine, set, assegnazioni SCL)"""
+    used = {}
+    for g in groups:
+        for e in g.values():
+            if e['kind'] != 'GlobalAccess' or not any(c[2] == 'Write' for c in e['cs']):
+                continue
+            aol = e.get('aol') or []
+            if len(aol) != 3 or aol[2][0] not in ('Inc', 'Start'):
+                continue
+            (db, _, _, _), (arr, abo, abs_, at), (mem, mbo, _, _) = aol
+            # indice: costante citata da RIDI del livello array (nella stessa tabella identificatori)
+            rr = (e.get('ridi') or [None, None])[1]
+            ie = g.get(int(rr)) if rr and rr.isdigit() else None
+            if ie is not None and ie.get('value') is not None:
+                try:
+                    used.setdefault((db, arr, mem), set()).add(int(str(ie['value'])))
+                except ValueError:
+                    pass
+            elif rr:
+                used.setdefault((db, arr, mem), set()).add('variabile')    # indice calcolato: non determinabile
+    return used
+
+
+def textlist_names(E, tlists):
+    """{nome elenco: id}: il record dell'elenco (intestazione ff + 32 byte + .. <id>) e' seguito dal nome
+    con prefisso di lunghezza. Serve quando il testo dell'allarme cita un ID vecchio dell'elenco
+    (elenco ricreato, OMB2600: CicloJB_MSG citato come 54242/24785, nel file e' 70280)."""
+    out = {}
+    for lid in tlists:
+        pat = re.compile(rb'\xff.{32}.{2,4}.\x10.\x00' + re.escape(U32.pack(lid)) + rb'\x00{4}', re.S)
+        for m in pat.finditer(E):
+            seg = E[m.end():m.end() + 300]
+            for k in re.finditer(rb'([\x03-\x60])([A-Za-z_][A-Za-z0-9_]*)', seg):
+                if len(k.group(2)) >= k.group(1)[0] - 1 >= 2:
+                    out.setdefault(k.group(2)[:k.group(1)[0] - 1].decode(), lid)
+                    break
+            break
+    return out
+
+
+# --------------------------------------------------------------------------- valori iniziali dei DB
+DB_LAYOUT = {}     # (db, membro, ...) -> (bit offset, bit size, tipo)
+UDT_LAYOUT = {}    # (tipo, membro, ...) -> (bit offset relativo, bit size, tipo)
+DB_IMAGES = {}     # nome DB -> immagine di memoria dei valori iniziali (bytes) o None
+DB_CTX = {}        # 'raw': .plf grezzo, 'E': flusso logico
+
+
+def build_db_layout(groups):
+    """Disposizione dei membri dei DB dagli accessi nelle tabelle ident (GlobalAccess: AO con BO/BS e TD)."""
+    DB_LAYOUT.clear()
+    UDT_LAYOUT.clear()
+    cand = {}
+    for g in groups:
+        for e in g.values():
+            if e['kind'] == 'InterfaceAccess' and e.get('aol') and len(e['aol']) >= 2:
+                # membri di un tipo (UDT) visti da una variabile locale/riferimento: offset relativi al tipo
+                m_ = re.search(r'Block&quot;\d+&quot;([^}]+)\}|Block"\d+"([^}]+)\}|UDT:-?\d+:(\S+)', e['aol'][0][3] or '')
+                if m_:
+                    udt = next(x for x in m_.groups() if x)
+                    names_ = [udt]
+                    for n, bo, bs, t in e['aol'][1:]:
+                        if not n:
+                            break
+                        names_.append(n)
+                        UDT_LAYOUT.setdefault(tuple(names_), (bo, bs, t))
+            if e['kind'] != 'GlobalAccess' or not e.get('aol'):
+                continue
+            names = []
+            for n, bo, bs, t in e['aol']:
+                if not n:
+                    continue
+                names.append(n)
+                c = cand.setdefault(tuple(names), {'bot': {}, 'bs': set()})
+                c['bot'][(bo, t)] = c['bot'].get((bo, t), 0) + 1
+                c['bs'].add(bs)
+    for k, c in cand.items():
+        (bo, t) = max(c['bot'], key=lambda x: c['bot'][x])     # versione piu' frequente (le vecchie sono rare)
+        m = re.search(r'Array\[(-?\d+)\.\.(-?\d+)\]', t or '')
+        bss = sorted(b for b in c['bs'] if b > 0)
+        bs = bss[0] if bss else -1
+        if m and bss:
+            cnt = int(m.group(2)) - int(m.group(1)) + 1
+            if len(bss) == 1 and cnt > 1 and bss[0] % cnt == 0:
+                bs = bss[0] // cnt      # visto solo l'accesso all'intero array
+        DB_LAYOUT[k] = (bo, bs, t)
+
+
+def _payload(d, oid, maxchunks=4000):
+    pat = re.compile(rb'\xff.{32}.{2,4}.\x10.\x00' + re.escape(U32.pack(oid)) + rb'\x00{4}', re.S)
+    m = pat.search(d)
+    if not m:
+        return None
+    out, last, n = bytearray(), m.end(), 0
+    for zm in ZRE.finditer(d, m.end()):
+        if zm.start() - last > 700:
+            break
+        r = _zchunk(d, zm.start())
+        if not r:
+            continue
+        out += r[0]
+        last = zm.start() + r[1]
+        n += 1
+        if n > maxchunks:
+            break
+    return bytes(out)
+
+
+def db_image(name):
+    """Immagine dei valori iniziali del DB `name`. Regola galvanica: se esiste il gemello 'c'+name
+    (dati macchina in EPROM, es. cDBM_Campo) si usano i suoi valori."""
+    for nm in ('c' + name, name):
+        if nm in DB_IMAGES:
+            if DB_IMAGES[nm] is not None:
+                return nm, DB_IMAGES[nm]
+            continue
+        img = None
+        E, d = DB_CTX.get('E'), DB_CTX.get('raw')
+        if E is not None and d is not None:
+            m = re.search(rb'\x01\x01\x03DB(?:.{30,80}?)?' + re.escape(bytes([len(nm) + 1]) + nm.encode()), E, re.S)     # V20/Software Unit: intestazione tra 'DB' e il nome
+            if m:
+                r = re.search(rb'\x4e\x20..\x11\x10\x22\x00(....)\x00{4}', E[m.start():m.start() + 4000], re.S)
+                if r:
+                    img = _payload(d, U32.unpack(r.group(1))[0])
+        DB_IMAGES[nm] = img
+        if img is not None:
+            return nm, img
+    return None, None
+
+
+TYPE_FMT = {'UInt': '<H', 'Int': '<h', 'USInt': '<B', 'SInt': '<b', 'Byte': '<B', 'Word': '<H', 'DWord': '<I',
+            'DInt': '<i', 'UDInt': '<I', 'Real': '<f', 'LReal': '<d', 'Char': '<B'}
+
+
+def db_value(path):
+    """Valore iniziale di 'DB.membro[i].membro...' (indici numerici). None se non determinabile."""
+    toks = re.findall(r'([A-Za-z_][A-Za-z0-9_]*)(?:\[(\d+)\])?', path)
+    if len(toks) < 2:
+        return None
+    db = toks[0][0]
+    names, bit = [db], 0
+    udt_path = None
+    lay = None
+    for n, idx in toks[1:]:
+        names.append(n)
+        lay = DB_LAYOUT.get(tuple(names)) if udt_path is None else None
+        if lay is None:
+            # membro non visto come accesso globale: disposizione del tipo dell'elemento (es. UCmp_DM_Dosatrice)
+            if udt_path is None:
+                prev = DB_LAYOUT.get(tuple(names[:-1])) or (0, 0, '')
+                m_ = re.search(r'of "?([^"\]]+)"?$', (prev[2] or '').replace('&quot;', '"'))
+                if not m_:
+                    return None
+                udt_path = [m_.group(1)]
+            udt_path.append(n)
+            lay = UDT_LAYOUT.get(tuple(udt_path))
+            if not lay:
+                return None
+        bo, bs, t = lay
+        bit += bo
+        if idx:
+            m = re.search(r'Array\[(-?\d+)\.\.(-?\d+)\]', t or '')
+            lo = int(m.group(1)) if m else 0
+            bit += (int(idx) - lo) * bs
+    typ = (lay or (0, 0, ''))[2] or ''
+    base = typ.split(':')[0]
+    nm, img = db_image(db)
+    if not img or bit < 0:
+        return None          # immagine assente o indice fuori dall'array (es. indice 0 di Array[1..n])
+    if base in ('String', 'WString') and bit % 8 == 0:
+        p = bit // 8
+        if base == 'String':
+            if p + 2 > len(img):
+                return None
+            ln = img[p + 1]
+            return "'%s'" % img[p + 2:p + 2 + ln].decode('latin1', 'replace')
+        if p + 4 > len(img):
+            return None
+        ln = struct.unpack_from('>H', img, p + 2)[0]
+        return "'%s'" % img[p + 4:p + 4 + 2 * ln].decode('utf-16-be', 'replace')
+    if base == 'Bool':
+        p = bit // 8
+        return bool(img[p] >> (bit % 8) & 1) if p < len(img) else None
+    fmt = TYPE_FMT.get(base)
+    if not fmt or bit % 8:
+        return None
+    p = bit // 8
+    if p + struct.calcsize(fmt) > len(img):
+        return None
+    v = struct.unpack_from(fmt, img, p)[0]
+    return round(v, 6) if isinstance(v, float) else v
+
+
+def db_value_at(db, aol):
+    """Valore iniziale di un membro di un DB passato come parametro (es. DBM_Carro: Carri_Base.UDB_DM_Carro):
+    aol = disposizione dell'accesso nel blocco chiamato [(param, bo, bs, tipo), (membro, bo, bs, tipo), ...];
+    l'offset del membro nel DB e' la somma degli offset dei membri (il primo e' il parametro)."""
+    if not aol or len(aol) < 2 or any('[' in (n or '') for n, _, _, _ in aol):
+        return None
+    bit = sum(bo for _, bo, _, _ in aol[1:])
+    typ = (aol[-1][3] or '').split(':')[-1]
+    nm, img = db_image(db)
+    if not img or bit < 0:
+        return None
+    if typ == 'Bool':
+        p = bit // 8
+        return bool(img[p] >> (bit % 8) & 1) if p < len(img) else None
+    fmt = TYPE_FMT.get(typ)
+    if not fmt or bit % 8 or bit // 8 + struct.calcsize(fmt) > len(img):
+        return None
+    v = struct.unpack_from(fmt, img, bit // 8)[0]
+    return round(v, 6) if isinstance(v, float) else v
+
+
+def scl_ref_path(el, lookup, depth=0):
+    """Percorso testuale di un'espressione di accesso (eventualmente REF(...)) con gli indici valutati:
+    es. REF("DBM_Campo".RegTemperatura[#NrRegTemp]) -> 'DBM_Campo.RegTemperatura[29]'."""
+    if el is None or depth > 30:
+        return None
+    out, ch, i = [], list(el), 0
+    while i < len(ch):
+        c = ch[i]
+        t = c.tag
+        if t == 'SymVa':
+            nm = (c.get('ODN') or '').replace('"', '').replace('#', '')
+            if nm:
+                out.append(nm)
+        elif t == 'Dot':
+            out.append('.')
+        elif t == 'BoxO':
+            j = i + 1
+            idx = None
+            while j < len(ch) and ch[j].tag != 'BoxC':
+                if ch[j].tag == 'Expression':
+                    idx = scl_eval(ch[j], lookup)
+                j += 1
+            if not isinstance(idx, int):
+                return None
+            out.append('[%d]' % idx)
+            i = j
+        elif t == 'Expression':
+            sub = scl_ref_path(c, lookup, depth + 1)
+            if sub is None:
+                return None
+            out.append(sub)
+        elif t in ('OpRef', 'OpDeref', 'BracO', 'BracC', 'BL', 'NL'):
+            pass
+        else:
+            return None
+        i += 1
+    return ''.join(out)
+
+
+# --------------------------------------------------------------------------- CPU (software PLC)
+def parse_plc_names(E, cont_ids):
+    """Nome della CPU per ogni contenitore software (rif. `03 20 .. 1c 10 10 00 <id>` nelle istanze).
+    Il nome compare nei record degli allarmi di sistema della CPU, ripetuto una volta per lingua
+    (`<len>PLC_Main<len>PLC_Main<len>PLC_Main...`), vicino al riferimento al contenitore."""
+    rep = re.compile(rb'([\x02-\x40])([A-Za-z][\x20-\x7e]{0,62}?)(?:\1\2){2,}', re.S)
+    names = {}
+    for cid in cont_ids:
+        pat = re.escape(b'\x1c\x10\x10\x00' + U32.pack(cid) + b'\x00' * 4)
+        cnt = {}
+        for k, m in enumerate(re.finditer(pat, E)):
+            if k > 20000:
+                break
+            seg = E[max(0, m.start() - 700):m.start() + 100]
+            for x in rep.finditer(seg):
+                if len(x.group(2)) == x.group(1)[0] - 1:
+                    nm = x.group(2).decode()
+                    cnt[nm] = cnt.get(nm, 0) + 1
+        if cnt:
+            names[cid] = max(cnt, key=lambda k_: cnt[k_])
+        else:
+            # riserva (progetti senza allarmi di sistema): nome 'PLC...'/'CPU...' seguito dal marcatore 'T 00'
+            pat2 = re.escape(U32.pack(cid) + b'\x00' * 4)
+            for k, m in enumerate(re.finditer(pat2, E)):
+                if k > 4000:
+                    break
+                seg = E[max(0, m.start() - 400):m.start() + 400]
+                for x in re.finditer(rb'([\x03-\x30])((?:PLC|CPU|Plc|Cpu)[A-Za-z0-9_ .\-]{0,40})T\x00', seg):
+                    if len(x.group(2)) == x.group(1)[0] - 1:
+                        nm = x.group(2).decode()
+                        cnt[nm] = cnt.get(nm, 0) + 1
+            if cnt:
+                names[cid] = max(cnt, key=lambda k_: cnt[k_])
+    return names
+
+
+# --------------------------------------------------------------------------- lingue del progetto
+CULTURE_RE = re.compile(rb'\x0c([a-z]{2,3}-[A-Z]{2})\((\d+)\)', re.S)
+CREF_RE = re.compile(rb'(.)\x20\x01\x00\x09\x10\x01\x00(....)\x00{4}', re.S)
+PROJ_SIG = re.compile(rb'\x40\x20\x01\x00\x09\x10\x01\x00(....)\x00{4}\x60\x20\x10\x00\x24\x10\x10\x00', re.S)
+
+
+def parse_project_languages(E):
+    """Lingue attive del progetto (Impostazioni progetto > Lingue).
+    Oggetti cultura: '...<id> ... 0c "it-IT(1040)"'. Nel record del progetto i riferimenti
+    18 20 01 00 09 10 01 00 <id> sono le lingue del progetto, 40 20 .. la lingua di riferimento,
+    3e 20 .. la lingua di editing. Se il record del progetto non ha l'elenco (formato diverso, es.
+    progetto convertito), si usa il record della biblioteca di progetto (ProjectLib), che nei test
+    riporta le stesse lingue. Ritorna dict(active=[lcid], reference=lcid, editing=lcid, source=str) o None."""
+    cul = {}
+    for m in CULTURE_RE.finditer(E):
+        pre = E[max(0, m.start() - 300):m.start()]
+        ids = [U32.unpack(x.group(1))[0] for x in re.finditer(rb'\x09\x10\x01\x00(....)\x00{4}', pre, re.S)]
+        if ids:
+            cul[ids[-1]] = int(m.group(2))
+    if not cul:
+        return None
+
+    def refs(a, b):
+        out = {}
+        for x in CREF_RE.finditer(E, max(0, a), b):
+            i = U32.unpack(x.group(2))[0]
+            if i in cul:
+                out.setdefault(x.group(1)[0], [])
+                if cul[i] not in out[x.group(1)[0]]:
+                    out[x.group(1)[0]].append(cul[i])
+        return out
+    res = None
+    for m in PROJ_SIG.finditer(E):          # l'ultima versione del record vince
+        r = refs(m.start() - 900, m.start() + 60)
+        ref_l = cul.get(U32.unpack(m.group(1))[0])
+        res = dict(active=r.get(0x18, []), reference=ref_l, editing=(r.get(0x3e) or [None])[0],
+                   source='progetto')
+    if res is None or not res['active']:
+        for m in re.finditer(rb'\x0bProjectLib', E):
+            r = refs(m.start(), m.start() + 700)
+            if r.get(0x18):
+                res = dict(active=r[0x18], reference=(res or {}).get('reference') or (r.get(0x40) or [None])[0],
+                           editing=(res or {}).get('editing') or (r.get(0x3e) or [None])[0],
+                           source='biblioteca di progetto')
+    if res and res['reference'] and res['reference'] not in res['active']:
+        res['active'].insert(0, res['reference'])
+    return res if res and res['active'] else None
+
+
+# --------------------------------------------------------------------------- risoluzione
+def index_from_instance_name(db, parts):
+    """Simula il trucco GetInstanceName(size=-6) + FIND '[' + MID + S_CONV usato nei progetti:
+    ultimi 6 caratteri del nome istanza completo, numero tra '[' e ']'."""
+    name = '%s.%s' % (db or '', '.'.join(parts))
+    tail = name[-6:]
+    i = tail.find('[')
+    if i < 0:
+        return None
+    ini = i + 2
+    end = len(tail) - ini
+    try:
+        return int(tail[ini - 1:ini - 1 + end])
+    except ValueError:
+        return None
+
+
+def resolve_operand(op, chain, assigns=None, notes=None):
+    """op: operando del blocco che contiene l'allarme.
+    chain: [(fb, argomenti passati a fb, blocco chiamante)] dal piu' esterno al piu' interno.
+    Risale la catena delle chiamate finche' trova una costante o un tag. Una variabile locale non passata
+    come parametro si cerca tra le assegnazioni del blocco (MOVE in KOP): se ha una sola sorgente la si usa."""
+    assigns = assigns or {}
+    level = len(chain) - 1
+    steps = 0
+    while op and op['kind'] == 'local' and steps < 30:
+        steps += 1
+        name = op['text'].split('.')[0]
+        if level >= 0:
+            fb, args, caller = chain[level][:3]
+        else:
+            fb, args, caller = (chain[0][2] if chain else None), {}, None
+        if name in args and args[name]['kind'] != 'none':
+            op = args[name]
+            level -= 1
+            continue
+        v = scl_value(chain, level, op['text'], notes)
+        if v is not None:
+            op = dict(kind='const', text=str(v), value=str(v))
+            continue
+        srcs = assigns.get((fb, op['text'])) or assigns.get((fb, name))
+        if srcs and len({(s_['kind'], s_['text']) for s_ in srcs}) > 1:
+            # alternative: se una sola e' calcolabile (catena di chiamate / SCL), si usa quella
+            # si sceglie solo se TUTTE le alternative sono calcolabili e danno lo stesso valore: un'alternativa
+            # non calcolabile puo' essere proprio quella che vale (es. PosEV: PRI.NrIstanza ha priorita' se <> 0)
+            res_, all_ok = {}, True
+            for s_ in srcs:
+                r_ = resolve_operand(s_, chain[:level + 1], assigns, None) if s_['kind'] == 'local' else s_
+                if r_['kind'] == 'const':
+                    res_[str(r_['value'])] = (s_, r_)
+                else:
+                    all_ok = False
+            if all_ok and len(res_) == 1:
+                s_, r_ = next(iter(res_.values()))
+                if notes is not None:
+                    notes.append('%s: le assegnazioni (%s) danno tutte %s = %s'
+                                 % (name, ', '.join(sorted({x['text'] for x in srcs})), s_['text'], r_['value']))
+                op = r_
+                continue
+        if srcs:
+            uniq = {(s['kind'], s['text']) for s in srcs}
+            if len(uniq) == 1:
+                if notes is not None:
+                    notes.append('%s assegnata nel codice di %s (MOVE %s)' % (name, fb, srcs[0]['text']))
+                op = srcs[0]
+                continue
+            alts = []
+            for s_ in srcs:
+                if (s_['kind'], s_['text']) not in {(a_['kind'], a_['text']) for a_ in alts}:
+                    alts.append(s_)
+            return dict(kind='alts', alts=alts, text='%s (assegnata in piu\' punti: %s)'
+                        % (name, ', '.join(sorted(t for _, t in uniq))))
+        if SCL_ASSIGNS.get((fb, name)) or SCL_ASSIGNS.get((fb, op['text'])):
+            # assegnata nel codice SCL del blocco con un valore non determinabile staticamente: valore di runtime
+            return dict(kind='runtime', text='%s (calcolata a runtime in %s)' % (name, fb))
+        if level >= 0:
+            return dict(kind='default', text='%s (parametro non collegato)' % name)
+        return dict(kind='local', text='%s (variabile locale di %s)' % (name, fb))
+    return op or dict(kind='none', text='(non collegato)')
+
+
+STR_FN = {'MID', 'FIND', 'LEFT', 'RIGHT', 'DELETE', 'INSERT', 'STRG_VAL', 'S_CONV', 'LEN', 'CONCAT'}
+
+
+def _expr_names(el):
+    fns, vars_ = set(), set()
+    for n in el.iter():
+        if n.tag == 'FctCa':
+            sub = n.find('Sub')
+            if sub is not None:
+                fns.add((sub.get('ODN') or '').upper())
+        elif n.tag == 'SymVa':
+            vars_.add((n.get('ODN') or '').replace('#', '').replace('"', ''))
+    return fns, vars_
+
+
+def name_derived(block, var, depth=0):
+    """True se nel blocco la variabile e' ricavata dal nome dell'istanza (manipolazione di stringhe:
+    MID/FIND/STRG_VAL/S_CONV/STRING_TO_*, variabili LAppStr/LIndx...). Se il blocco non ha assegnazioni SCL
+    (blocco KOP, es. PA_Singolo_BOOL) si accetta la vecchia regola (True)."""
+    if depth > 4:
+        return False
+    owned = [k for k in SCL_ASSIGNS if k[0] == block]
+    if not owned:
+        return True
+    base = var.split('.')[0]
+    recs = SCL_ASSIGNS.get((block, var)) or SCL_ASSIGNS.get((block, base)) or []
+    for r in recs:
+        fns, vars_ = _expr_names(r['rhs'])
+        if fns & STR_FN or any(f.startswith('STRING_TO_') or f.startswith('WSTRING_TO_') for f in fns):
+            return True
+        if any(v.startswith(('LAppStr', 'LIndx', 'LStr')) for v in vars_):
+            return True
+        vs = {v for v in vars_ if v}
+        if len(vs) == 1 and not (fns - {f for f in fns if '_TO_' in f}):
+            v = vs.pop()
+            if v != var and v in {k[1] for k in owned} and name_derived(block, v, depth + 1):
+                return True
+    return False
+
+
+def scl_value(chain, level, name, notes=None, depth=0):
+    """Valore costante di una variabile `name` vista dal blocco chain[level], cercandola:
+    1) tra gli argomenti della chiamata del blocco (e risalendo); 2) tra le assegnazioni SCL nel blocco;
+    3) tra le assegnazioni SCL nel chiamante a `<istanza>.<name>` (es. #EV_X.NrIstanza := ...)."""
+    if depth > 12:
+        return None
+    memo = CURRENT.setdefault('memo', {})
+    key = (level, name)
+    if key in memo:
+        return memo[key]
+    memo[key] = None            # protezione da cicli
+    v = _scl_value(chain, level, name, notes, depth)
+    memo[key] = v
+    return v
+
+
+def _scl_value(chain, level, name, notes=None, depth=0):
+    if level >= 0:
+        fb, args, caller, inst = (tuple(chain[level]) + (None,))[:4]
+    else:
+        fb, args, caller, inst = (chain[0][2] if chain else None), {}, None, None
+    base = name.split('.')[0]
+    a = args.get(name) or args.get(base)
+    if a is not None and a['kind'] != 'none':
+        if a['kind'] == 'const':
+            return scl_const(str(a['value']))
+        if a['kind'] == 'local':
+            return scl_value(chain, level - 1, a['text'], notes, depth + 1)
+        return None
+
+    def ev(recs, lvl, label):
+        recs = [r for r in recs if not r['cond']] or recs
+        if len(recs) > 6:
+            return None          # troppe assegnazioni diverse: valore non determinabile staticamente
+        vals = {scl_eval(r['rhs'], lambda v: scl_value(chain, lvl, v, None, depth + 1)) for r in recs}
+        vals.discard(None)
+        if len(vals) == 1:
+            v = vals.pop()
+            if notes is not None:
+                notes.append('%s calcolato dal codice SCL di %s = %s' % (label, recs[0]['owner'], v))
+            return v
+        return None
+    recs = SCL_ASSIGNS.get((fb, name))
+    if recs:
+        v = ev(recs, level, name)
+        if v is not None:
+            return v
+    # variabile ricavata dal nome dell'istanza (GetSymbolName/GetInstanceName + stringhe) -> indice [n]
+    if (fb in GETINST and CURRENT.get('index') is not None and SCL_ASSIGNS.get((fb, base))
+            and not (depth == 0 and 'string' in (CURRENT.get('sd_fmt') or '').lower())
+            and name_derived(fb, base) and '.' not in name):
+        if notes is not None:
+            notes.append('%s = indice dell\'istanza [%s] (ricavato dal nome)' % (name, CURRENT['index']))
+        return CURRENT['index']
+    # accesso a struttura via riferimento/copia: DM.NrVasca con DM := REF("DBM_Campo".X[i]) -> valore del DB
+    if '.' in name:
+        rest = name[len(base):]
+        for r in [r for r in SCL_ASSIGNS.get((fb, base), []) if not r['cond']] or SCL_ASSIGNS.get((fb, base), []):
+            pth = scl_ref_path(r['rhs'], lambda v: scl_value(chain, level, v, None, depth + 1))
+            if pth and pth.split('.')[0] in DB_DBNAMES:
+                v = db_value(pth + rest)
+                if v is not None:
+                    if notes is not None:
+                        notes.append('%s = %s%s = %s (valore iniziale di %s)' % (name, pth, rest, v, db_image(pth.split('.')[0])[0]))
+                    return v
+    if inst and level >= 0:
+        tgt = '%s.%s' % (inst, name)
+        recs = SCL_ASSIGNS.get((caller, tgt))
+        if not recs:
+            cand = SCL_ASSIGNS_BY_TARGET.get(tgt, [])
+            if len({r['owner'] for r in cand}) == 1:
+                recs = cand
+        if recs:
+            return ev(recs, level - 1, tgt)
+    return None
+
+
+SIG_NEVER = [False]
+VERIFIED = {}        # 'cpu|db|istanza' -> {testo avviso: nota}  (avvisi controllati dall'utente)
+
+
+def load_verified(path):
+    """File JSON: [{"cpu": .., "db": .., "istanza": .., "avviso": testo esatto, "nota": .., "chi": .., "data": ..}]"""
+    VERIFIED.clear()
+    for e in json.load(open(path, encoding='utf-8')):
+        k = '%s|%s|%s' % (e.get('cpu'), e.get('db'), e.get('istanza'))
+        VERIFIED.setdefault(k, {})[e.get('avviso')] = dict(nota=e.get('nota'), chi=e.get('chi'), data=e.get('data'))
+CALLS_ALL = []
+SRV_USED = {}
+OWNER_MULTI = set()   # (blocco, 'Arr[n]') richiami di elementi di array di multi-istanze riconosciuti nelle reti
+CURRENT = {}   # contesto dell'allarme in corso di composizione (es. nome CPU per $$CpuName$$)
+
+
+def _sd_score(blk, an):
+    """quante variabili collegate agli SD dell'allarme sono scritte nel codice del blocco"""
+    tg = {_norm_name(s_['target']['text']).split('.')[0] for s_ in BLOCK_STMTS.get(blk, [])}
+    tg |= {t.split('.')[0] for (o, t) in SCL_ASSIGNS if o == blk}
+    return sum(1 for pin, op in an['args'].items() if re.fullmatch(r'SD_\d+', pin) and op.get('kind') == 'local'
+               and _norm_name(op['text']).split('.')[0] in tg)
+
+
+def _drop_absent_positions(chain, site, sds, warn):
+    fr = frames_for_chain(chain)
+    if fr is None:
+        return
+    ids = BLOCK_IDENT.get(fr.fb, {})
+    bits = {}
+    for nm in ids:
+        m = re.fullmatch(r'Conf\.oXPos(\d)Pr', nm)
+        if m:
+            try:
+                v = fr.read(nm, site['key'])
+            except Exception:
+                return
+            if len(v) == 1 and isinstance(v[0][1], bool):
+                bits[m.group(1)] = v[0][1]
+    absent = [k for k, b in bits.items() if b is False]
+    if not absent:
+        return
+    vals = set()
+    for k in absent:
+        try:
+            for c, x in fr.read('LTipo_Pos%s' % k, site['key']):
+                if not isinstance(x, Rt):
+                    vals.add(x)
+        except Exception:
+            pass
+    for sd, op in sds.items():
+        if op.get('kind') == 'alts' and op.get('interp'):
+            keep = [a for a in op['alts'] if a.get('value') not in vals]
+            if len(keep) < len(op['alts']):
+                if keep:
+                    op['alts'] = keep
+                    warn.append('posizione %s senza sensore (configurazione): relativo allarme escluso'
+                                % '/'.join(absent))
+                else:
+                    warn.append('nessun sensore di posizione da configurazione: allarme non attivabile')
+                    CURRENT['not_activatable'] = True
+        elif op.get('kind') == 'const' and op.get('interp') and op.get('value') in vals and len(absent) == len(bits):
+            warn.append('nessun sensore di posizione da configurazione: allarme non attivabile')
+            CURRENT['not_activatable'] = True
+
+
+def _sensor_symbols(chain, k):
+    """nomi dei simboli collegati alla posizione k: ingresso XPos<k> diretto, oppure Sym di RifSym/SumRifSym il
+    cui Ret_Val va in ...Stato.NomeXPos<k> della struttura HMI usata dall'istanza"""
+    fb_, args_, caller_, inst_ = (tuple(chain[-1]) + (None,) * 4)[:4]
+    out = []
+    a = (args_ or {}).get('XPos%d' % k)
+    if a and a.get('kind') in GLOBAL_KINDS:
+        out.append(a['text'])
+    ho = (args_ or {}).get('HMI_opz') or {}
+    keys = [_norm_name(ho.get('text') or '')] if ho.get('kind') in GLOBAL_KINDS else []
+    if inst_:
+        keys.append('%s.HMI' % inst_)
+    for c in CALLS_ALL:
+        if c['owner'] != caller_ or (c['callee'] or '').split('.')[-1] not in ('RifSym', 'SumRifSym'):
+            continue
+        rv = _norm_name((c['args'].get('Ret_Val') or {}).get('text') or '')
+        if rv.endswith('Stato.NomeXPos%d' % k) and any(kk and rv.startswith(kk + '.') for kk in keys):
+            out += [v['text'] for p, v in c['args'].items() if p.startswith('Sym') and v.get('kind') in GLOBAL_KINDS]
+    return out
+
+
+def _check_position_names(chain, site, eff, tlists, warn):
+    fr = frames_for_chain(chain)
+    if fr is None or not BLOCK_IDENT.get(fr.fb, {}).get('LTipo_Pos1'):
+        return
+    tl = next((fi.get('textlist_id') for tp_, fl_ in eff.values() for fi in fl_.values()
+               if fi.get('domain') == 'AlarmTextTextList' and 'Tipi' in (fi.get('textlist') or '')), None)
+    ents = {e[0]: e[2] for e in tlists.get(tl, []) if e[0] == e[1]}
+    if not ents:
+        return
+    for k in (1, 2):
+        vals = [x for c, x in fr.read('LTipo_Pos%d' % k, site['key']) if isinstance(x, int) and not isinstance(x, bool)]
+        if len(set(vals)) != 1:
+            continue
+        v = vals[0]
+        own, opp = ents.get(v), ents.get(v ^ 1)
+        if not own or not opp or own == opp:
+            continue
+        for sym in _sensor_symbols(chain, k):
+            low = sym.lower()
+            has = lambda w: re.search(r'(?<![a-z])%s(?![a-z])' % re.escape(w.lower()), low) is not None
+            if has(opp) and not has(own):
+                warn.append('nomi (informativo): il sensore della posizione %d "%s" contiene "%s", '
+                            'ma la posizione dell\'elettrovalvola e\' "%s"' % (k, sym, opp, own))
+
+
+def _tl_of_sd(eff, sd):
+    for tp_, fl_ in eff.values():
+        for fi in fl_.values():
+            if fi.get('sd') == sd and fi.get('domain') == 'AlarmTextTextList' and fi.get('textlist_id') is not None:
+                return fi['textlist_id']
+    return None
+
+
+def _strong(alts):
+    st = [a for a in alts if not isinstance(a.get('value'), WeakStr)]
+    return st or alts
+
+
+def _uniq(xs):
+    out = []
+    for x in xs:
+        if x not in out:
+            out.append(x)
+    return out
+
+
+def render_field(info, op, tlists, tl_id, lang=None):
+    k = op['kind']
+    dom = info.get('domain')
+    if (k != 'const' and 'string' in (info.get('format') or '').lower() and not os.environ.get('ZDOTSREF')
+            and re.match(r'L?AppStr', str(op.get('text') or ''))):
+        # riferimento allo schema non ricavabile: niente '...' (regola di Oscar), campo vuoto
+        if k == 'alts' and any(a.get('kind') == 'const' for a in op.get('alts', [])):
+            pass
+        else:
+            return ''
+    if dom == 'AlarmTextKeyword':
+        kw = info.get('keyword') or ''
+        if kw.lower() == 'cpuname':
+            return CURRENT.get('cpu') or '<nome CPU>'
+        return '<%s>' % kw
+    if dom == 'AlarmTextTextList':
+        if k == 'const':
+            try:
+                v = int(op['value']) if isinstance(op['value'], Unset) else int(str(op['value']).strip("'"))
+            except ValueError:
+                return '<%s>' % op['text']
+            ents_ = sorted(tlists.get(tl_id, []), key=lambda e_: e_[1] - e_[0])   # voci a valore singolo prima
+            for lo, hi, txt, tx in ents_:
+                if lo <= v <= hi:
+                    return tx.get(lang, txt) if lang is not None else txt
+            if CURRENT.get('called') is False:
+                # riserva: dati macchina non configurati, nessuna incoerenza
+                return '[%s]' % info.get('textlist')
+            return '[valore %d non in elenco %s]' % (v, info.get('textlist'))
+        if k == 'alts' and all(a['kind'] in ('const', 'runtime') for a in op['alts']):
+            return ' / '.join(_uniq(render_field(info, a, tlists, tl_id, lang) for a in _strong(op['alts'])))
+        if k == 'runtime' and PLACEHOLDER_MODE == 'doc':
+            return '[%s]' % info.get('textlist')          # voce dell'elenco scelta a runtime
+        return '<%s -> elenco %s>' % (op['text'], info.get('textlist'))
+    if k == 'const':
+        return str(op['value']).strip("'")
+    if k == 'none':
+        return '<non collegato>'
+    if k == 'default':
+        return '<%s>' % op['text']          # parametro non collegato: e' un problema, resta visibile
+    if k == 'runtime' and PLACEHOLDER_MODE == 'doc':
+        return runtime_placeholder(info)
+    if k == 'alts' and PLACEHOLDER_MODE == 'doc':
+        if all(a['kind'] in ('const', 'runtime') for a in op['alts']):
+            return ' / '.join(_uniq(render_field(info, a, tlists, tl_id, lang) for a in _strong(op['alts'])))
+        return runtime_placeholder(info)
+    if PLACEHOLDER_MODE == 'tag':
+        return '<%s>' % op['text']
+    return runtime_placeholder(info)
+
+
+# Segnaposto per i valori generati a runtime (campo collegato a una variabile): la variabile resta in
+# 'values'; nel testo per la documentazione si mostra la forma del valore. 'tag' = mostra la variabile.
+PLACEHOLDER_MODE = 'doc'
+LANG_OVERRIDE = None   # lingue scelte dall'utente (--lingue)
+
+
+def runtime_placeholder(info):
+    fmt = (info.get('format') or '').lower()
+    prec = info.get('precision', -1)
+    if 'string' in fmt or 'char' in fmt:
+        return '...'
+    if 'hex' in fmt:
+        return '16#x'
+    if 'binary' in fmt or 'bin' == fmt:
+        return '2#x'
+    if 'float' in fmt or 'real' in fmt or 'exponent' in fmt:
+        return 'x.' + 'x' * (prec if prec and prec > 0 else 2)
+    if 'decimal' in fmt or 'int' in fmt:
+        return 'x.' + 'x' * prec if prec and prec > 0 else 'x'
+    return '...'
+
+
+def expand_variants(sds, limit=24):
+    """Combinazioni dei valori alternativi costanti (un Program_Alarm che copre piu' messaggi, es. ON/OFF):
+    lista di dizionari sd -> operando costante. Se non ci sono alternative: [sds]."""
+    # le alternative calcolate dall'interprete portano la loro condizione: si tengono solo le combinazioni
+    # possibili quando l'allarme scatta (condizione SIG), es. Pos1/ON ma non Pos1 con il sensore di Pos2
+    combos = [(dict(sds), CURRENT.get('sig', True))]
+    for sd, op in sds.items():
+        if op.get('kind') == 'alts' and op.get('alts') and all(a['kind'] in ('const', 'runtime') for a in op['alts']):
+            new = []
+            strong = [a for a in op['alts'] if not isinstance(a.get('value'), WeakStr)]
+            weak = [a for a in op['alts'] if isinstance(a.get('value'), WeakStr)]
+            for c, f in combos:
+                got = False
+                for group in (strong, weak):
+                    for a in group:
+                        f2 = F_and(f, a['cond']) if 'cond' in a else f
+                        if f2 is False or not F_sat(f2, 2000):
+                            continue
+                        d = dict(c)
+                        d[sd] = a
+                        new.append((d, f2))
+                        got = True
+                    if got:
+                        break
+            combos = new[:limit] or combos
+    seen, out = set(), []
+    for c, f in combos:
+        k = tuple(sorted((sd, repr(op.get('value')) if op.get('kind') == 'const' else id(op)) for sd, op in c.items()))
+        if k not in seen:
+            seen.add(k)
+            out.append(c)
+    return out
+
+
+def fill_template(tpl, fields, sds, tlists, lang=None):
+    def sub(m):
+        info = fields.get(m.group(1), {})
+        sd = info.get('sd')
+        op = sds.get(sd, dict(kind='none', text='(non collegato)'))
+        tl_id = info.get('textlist_id')
+        return render_field(info, op, tlists, tl_id, lang)
+    return re.sub(r'\{(\d+)\}', sub, tpl or '')
+
+
+# --------------------------------------------------------------------------- assemblaggio
+def lang_name(lc):
+    return LCID_NAMES.get(lc, '0x%04x' % lc)
+
+
+def extract(path):
+    d = load_plf(path)
+    E = expand(d)
+    inst = parse_instances(E)
+    types = {}
+    for t in parse_types(E):
+        if t['type_obj'] not in types or (types[t['type_obj']].get('class_obj') is None and t.get('class_obj')):
+            types[t['type_obj']] = t
+    dbs = parse_dbs(E)
+    classes = parse_classes(E)
+    texts_old = parse_texts(E)
+    texts_lang = parse_texts_lang(E)
+    DB_CTX.clear()
+    DB_CTX.update(raw=d, E=E)
+    DB_IMAGES.clear()
+    groups, heads, calls = build_model(E)
+    DB_DBNAMES.clear()
+    DB_DBNAMES.update(dbs.values())
+    tlists = parse_textlists(E)
+    tl_names = textlist_names(E, tlists)
+    SRV_USED.clear()
+    SRV_USED.update(servizi_used(groups))
+    for by_ in texts_lang.values():
+        for tp_, fl_ in by_.values():
+            for fi_ in fl_.values():
+                if fi_.get('textlist') and not tlists.get(fi_.get('textlist_id')) and tl_names.get(fi_['textlist']):
+                    fi_['textlist_id'] = tl_names[fi_['textlist']]      # ID vecchio: elenco cercato per nome
+
+    by_db, fb_of_db, multi, alarm_nets, assigns = {}, {}, {}, {}, {}
+    multi_all = []
+    for c in calls:
+        if c['callee'] == 'Program_Alarm':
+            alarm_nets[(c['owner'], c['inst'])] = c
+        elif c['callee'] == 'MOVE':
+            out_op = c['args']['out']
+            if out_op['kind'] == 'local':
+                assigns.setdefault((c['owner'], out_op['text']), []).append(c['args']['in'])
+        elif c['inst_kind'] == 'MultInstAccess':
+            multi[(c['owner'], c['inst'])] = c
+            multi_all.append(c)
+        elif c['inst_kind'] == 'AufDBBlock' and c['inst']:
+            by_db[c['inst']] = c
+            fb_of_db[c['inst']] = c['callee']
+
+    CALLS_ALL[:] = calls
+    UNNAMED_USED.clear()
+    INST_INDEX.clear()
+    INST_INDEX.update(by_db=by_db, multi=multi)
+    # lingue: quelle attive nel progetto; in mancanza, quelle dei testi degli allarmi e degli elenchi
+    text_lcids = {lc for v in tlists.values() for e in v for lc in e[3]}
+    text_lcids |= {lc for v in texts_lang.values() for lc in v if lc is not None}
+    plang = parse_project_languages(E)
+    proj_lcids = set(plang['active']) if plang else set(text_lcids)
+    if LANG_OVERRIDE:
+        proj_lcids = set(LANG_OVERRIDE)
+    # blocchi che ricavano dati dal nome della propria istanza (GetSymbolName legge il nome del tag collegato a
+    # un ingresso, es. il riferimento di schema elettrico: non c'entra con l'indice dell'istanza)
+    getinst = {c['owner'] for c in calls if c['callee'] in ('GetInstanceName', 'GetInstancePath')}
+    GETINST.clear()
+    GETINST.update(getinst)
+    # multi-istanze usate come istanza di una chiamata in qualche rete (tabelle ident, AK="Multiinstance")
+    OWNER_MULTI.clear()
+    OWNER_MULTI.update((c['owner'], c['inst']) for c in multi_all if c.get('inst') and '[' in str(c['inst']))
+    used_multi = {e['name'] for g_ in groups for e in g_.values()
+                  if e['kind'] == 'MultInstAccess' and any(c[2] == 'Multiinstance' for c in e['cs'])}
+    # lingua di riferimento del progetto: quella presente nel maggior numero di testi di allarme
+    cnt = {}
+    for t_ in types.values():
+        for lc in texts_lang.get(t_['type_obj']) or {}:
+            cnt[lc] = cnt.get(lc, 0) + 1
+    proj_base = max(cnt, key=lambda k: cnt[k]) if cnt else None
+    if plang and plang.get('reference'):
+        proj_base = plang['reference']
+    out = []
+    # CPU: contenitore software dell'istanza; se manca, quello prevalente tra le istanze dello stesso DB
+    by_grp = {}
+    for r in inst:
+        if r.get('cpu_obj'):
+            by_grp.setdefault(r['group'], {}).setdefault(r['cpu_obj'], 0)
+            by_grp[r['group']][r['cpu_obj']] += 1
+    for r in inst:
+        if not r.get('cpu_obj') and by_grp.get(r['group']):
+            g_ = by_grp[r['group']]
+            r['cpu_obj'] = max(g_, key=lambda k_: g_[k_])
+    cpu_ids = sorted({r['cpu_obj'] for r in inst if r.get('cpu_obj')})
+    cpu_names = parse_plc_names(E, cpu_ids)
+    for n_, cid in enumerate(cpu_ids, 1):
+        cpu_names.setdefault(cid, 'CPU %d' % n_ if len(cpu_ids) > 1 else 'PLC')
+    excluded_to = [r for r in inst if r.get('techobj')]
+    inst = [r for r in inst if not r.get('techobj')]
+    # allarmi automatici di S7-GRAPH (interlock, supervisione, tempo di passo): fuori perimetro
+    excluded_graph = [r for r in inst if r['name'].split('\\')[-1] in GRAPH_ALARMS]
+    inst = [r for r in inst if r['name'].split('\\')[-1] not in GRAPH_ALARMS]
+    _only = os.environ.get('ZONLY')
+    for r in inst:
+        if _only and not re.search(_only, r['name']):
+            continue
+        t = types.get(r['type_obj'], {})
+        abbr = classes.get(r.get('class_obj') or t.get('class_obj'))
+        cname, ack, prio = STD_CLASSES.get(abbr, (None, None, None))
+        if cname is None and abbr:
+            for k, v in STD_CLASSES.items():
+                if v[0].lower() == str(abbr).lower():
+                    abbr, (cname, ack, prio) = k, (v[0], v[1], v[2])
+                    break
+            else:
+                cname = abbr
+        warn = []
+        # testi: quelli del tipo, sostituiti lingua per lingua da quelli dell'istanza (override)
+        type_txt = dict(texts_lang.get(r['type_obj']) or {})
+        over = texts_lang.get(r['inst_obj']) or {}
+        if not type_txt and r['type_obj'] in texts_old:
+            type_txt = {None: texts_old[r['type_obj']]}
+        base_lc = proj_base if proj_base in type_txt else next(iter(type_txt), None)
+        eff = dict(type_txt)
+        eff.update(over)
+        if over:
+            warn.append('testo modificato nell\'istanza (override) per: %s'
+                        % ', '.join(lang_name(l) for l in over))
+        db = dbs.get(r['group'])
+        parts = r['name'].split('\\')
+        _ix = [re.search(r'\[(\d+)\]$', p_) for p_ in parts[:-1]]
+        _ix = [int(m_.group(1)) for m_ in _ix if m_]
+        CURRENT['index'] = _ix[-1] if _ix else None
+        CURRENT['cpu'] = cpu_names.get(r.get('cpu_obj'))
+        CURRENT['memo'] = {}
+        fb = fb_of_db.get(db)
+        chain, cur = [], fb
+        if db in by_db:
+            chain.append((fb, by_db[db]['args'], by_db[db]['owner'], db))
+        else:
+            warn.append('chiamata del DB %s non trovata' % db)
+        if cur is None and len(parts) > 1:
+            owners = {o for (o, i) in alarm_nets if i == parts[-1] and o}
+            if len(owners) == 1:
+                cur = owners.pop()
+                warn[-1:] = []
+                warn.append('FB dedotto dalla rete Program_Alarm (chiamata del DB non trovata)')
+                parts_walk = []
+            else:
+                parts_walk = parts[:-1]
+        else:
+            parts_walk = parts[:-1]
+        # 'Reg\\Reg[9]\\...': il primo e' il nome dell'array, non un'istanza
+        parts_walk = [p for k_, p in enumerate(parts_walk)
+                      if not (k_ + 1 < len(parts_walk) and parts_walk[k_ + 1].startswith(p + '['))]
+        called = db in by_db
+        for k_p, p in enumerate(parts_walk):
+            c = multi.get((cur, p))
+            if c is not None and k_p == len(parts_walk) - 1 and (c['callee'], parts[-1]) not in alarm_nets:
+                # ultima istanza: se un'altra chiamata con lo stesso nome richiama il blocco che dichiara l'allarme,
+                # vale quella (nomi uguali in tabelle di identificatori vicine)
+                alt_ = [v for v in multi_all if v['inst'] == p and (v['callee'], parts[-1]) in alarm_nets]
+                if len({v['callee'] for v in alt_}) == 1:
+                    warn.append('chiamata %s: scelta quella di %s (tipo %s) invece di %s'
+                                % (p, alt_[0]['owner'], alt_[0]['callee'], c['callee']))
+                    c = alt_[0]
+            own_calls = cur is not None and not str(cur).startswith('blocco#') and any(o_ == cur for (o_, i_) in multi)
+            if not c and '[' in p and own_calls:
+                # il blocco ha le sue chiamate riconosciute e non richiama questo elemento: riserva, salvo una rete
+                # isolata attribuita a un blocco estraneo (Ga1900: Reg[4] in StazioneCS). Non valgono i blocchi
+                # che richiamano a loro volta molti elementi dello stesso array (altra CPU, copia di biblioteca)
+                base_ = p.split('[')[0]
+                cands = [v for v in multi_all if v['inst'] == p and v['owner'] != cur
+                         and not str(v['owner']).startswith('blocco#')
+                         and sum(1 for (o2, i2) in OWNER_MULTI if o2 == v['owner'] and i2.split('[')[0] == base_) < 3]
+                if len({v['callee'] for v in cands}) == 1:
+                    c = cands[0]
+                    warn.append('chiamata %s attribuita a %s invece di %s (blocco della rete incerto)'
+                                % (p, c['owner'], cur))
+            elif not c:
+                # riserva: proprietario della rete non riconosciuto -> unica chiamata con questo nome di istanza
+                cands = [v for v in multi_all if v['inst'] == p]
+                if len(cands) > 1 and db:
+                    # piu' chiamate con lo stesso nome: si sceglie quella i cui argomenti citano il DB (FL2, St10, ...)
+                    toks = [t for t in re.split(r'[_.]', db) if t and t.upper() != 'DB']
+                    def sc_(v):
+                        txt = ' '.join(x.get('text') or '' for x in v['args'].values()).replace(':', ' ').replace('.', ' ')
+                        return sum(1 for t in toks if re.search(r'(?<![A-Za-z0-9])%s(?![A-Za-z0-9])' % re.escape(t), txt))
+                    top = max(sc_(v) for v in cands)
+                    best_ = [v for v in cands if sc_(v) == top]
+                    if top > 0 and len(best_) == 1:
+                        cands = best_
+                if cands and (len(cands) == 1 or len({v['callee'] for v in cands}) == 1):
+                    c = cands[0]
+                    warn.append('chiamata %s attribuita a %s invece di %s (blocco della rete incerto)'
+                                % (p, c['owner'], cur))
+            if not c and '[' in p:
+                # elemento di un array di multi-istanze: se nessuna rete lo richiama e' inutilizzato (riserva)
+                base = p.split('[')[0]
+                cb = multi.get((cur, base)) or next((v for (o, i), v in multi.items()
+                                                     if o == cur and i.split('[')[0] == base), None)
+                if cb:
+                    called = False
+                    warn.append('istanza %s non richiamata nel codice (elemento di array inutilizzato)' % p)
+                    chain.append((cb['callee'], {}, cur, p))
+                    cur = cb['callee']
+                    continue
+            if not c:
+                called = False
+                warn.append('chiamata %s non trovata in %s' % (p, cur))
+                break
+            # chiamante = blocco che contiene davvero la chiamata (anche quando e' stata trovata come riserva)
+            chain.append((c['callee'], c['args'], c.get('owner') or cur, p))
+            cur = c['callee']
+        if not chain or chain[-1][0] != cur:
+            chain.append((cur, {}, chain[-1][0] if chain else None, None))
+        # elementi di array di multi-istanze (All[30]): richiamati se una rete li usa come istanza
+        arr = [p for p in parts[:-1] if '[' in p]
+        def _used(p):
+            # richiamo dell'elemento nel blocco che contiene l'array (non in un blocco qualsiasi: con piu' CPU
+            # o copie di biblioteca gli stessi nomi All[n] compaiono in blocchi diversi)
+            caller = next((el[2] for el in chain if len(el) > 3 and el[3] == p), None)
+            if caller and not str(caller).startswith('blocco#') and any(o_ == caller for (o_, i_) in OWNER_MULTI):
+                if (caller, p) in OWNER_MULTI:
+                    return True
+                # rete non riconosciuta dal parser KOP: vale la tabella ident, se nessun altro blocco richiama
+                # un elemento con questo nome (altrimenti il richiamo e' di quell'altro blocco)
+                # un elemento con questo nome (altrimenti il richiamo e' di quell'altro blocco). Conta come altro
+                # proprietario solo un blocco che richiama almeno 3 elementi dello stesso array: una rete isolata
+                # in un blocco estraneo e' un errore di attribuzione (Ga1900: Reg[4] in StazioneCS)
+                base_ = p.split('[')[0]
+                others = {o_ for (o_, i_) in OWNER_MULTI if i_ == p and o_ != caller}
+                others = {o_ for o_ in others
+                          if sum(1 for (o2, i2) in OWNER_MULTI if o2 == o_ and i2.split('[')[0] == base_) >= 3}
+                return p in used_multi and not others
+            return p in used_multi
+        if arr:
+            for p in arr:
+                if _used(p):
+                    continue
+                called = False
+                msg = 'istanza %s non richiamata nel codice (elemento di array inutilizzato)' % p
+                if msg not in warn:
+                    warn.append(msg)
+            if all(_used(p) for p in arr):
+                called = True
+        msrv = re.fullmatch(r'Servizi_PA_(\w+?)\[(\d+)\]', parts[-1]) or (
+            len(parts) > 1 and re.fullmatch(r'Servizi_PA_(\w+?)\[(\d+)\]', parts[-2]))
+        rule = None
+        if msrv:
+            rule = next((r_ for r_ in SERVIZI_RULES if msrv.group(1).startswith(r_[0])), None)
+            if rule:
+                idx_ = int(msrv.group(2))
+                hit = any(arr == rule[1] and mem == rule[2] and idx_ in ix
+                          for (db_, arr, mem), ix in SRV_USED.items() if db_ == db or db is None)
+                called = hit
+                warn[:] = [w for w in warn if 'Servizi_PA' not in w]
+                warn.append('%s[%d].%s %s nel programma (regola dei servizi)'
+                            % (rule[1], idx_, rule[2], 'scritto' if hit else 'mai scritto'))
+        CURRENT['called'] = called
+        CURRENT['srv'] = bool(msrv and rule) if msrv else False
+        if cur and not BLOCK_STMTS.get(cur) and not any(o_ == cur for (o_, i_) in alarm_nets):
+            # tipo senza codice leggibile: e' il blocco senza nome (blocco#...) che dichiara questo allarme
+            bl_ = {o_ for (o_, i_) in alarm_nets if i_ == parts[-1] and str(o_).startswith('blocco#')
+                   and o_ not in UNNAMED_USED}
+            if len(bl_) == 1:
+                b_ = bl_.pop()
+                UNNAMED_USED.add(b_)
+                BLOCK_STMTS[cur] = BLOCK_STMTS.get(b_, [])
+                for (o_, i_), v_ in list(alarm_nets.items()):
+                    if o_ == b_:
+                        alarm_nets[(cur, i_)] = v_
+                for d_ in (ALARM_SITES, SCL_CALL_SITES):
+                    for v_ in d_.values():
+                        if v_['owner'] == b_:
+                            v_['owner'] = cur
+                FRAME_CACHE.clear()
+        an = alarm_nets.get((cur, parts[-1]))
+        if an is None:
+            cands = [v for (o, i), v in alarm_nets.items() if i == parts[-1]]
+            sigs = {tuple(sorted((k, x['text']) for k, x in v['args'].items() if x['kind'] != 'none')) for v in cands}
+            if cands and len(sigs) == 1:
+                an = cands[0]
+                warn.append('rete Program_Alarm %s attribuita a %s (blocco della rete incerto)' % (parts[-1], an['owner']))
+                walk_failed = any('non trovata in' in w_ and w_.startswith('chiamata') for w_ in warn)
+                if an['owner'] and chain and chain[-1][0] != an['owner'] and (walk_failed or cur is None):
+                    # il blocco che contiene l'allarme e' quello della rete: livello aggiunto alla catena
+                    chain.append((an['owner'], {}, chain[-1][0], parts[-2] if len(parts) > 1 else None))
+                    cur = an['owner']
+                elif (an['owner'] and chain and chain[-1][0] == cur and cur != an['owner']
+                      and not str(an['owner']).startswith('blocco#') and len(parts) > 1
+                      and chain[-1][3] == parts[-2] and any(o_ == cur for (o_, i_) in alarm_nets)
+                      and not any(o_ == cur and i_ == parts[-1] for (o_, i_) in alarm_nets)
+                      and _sd_score(an['owner'], an) >= _sd_score(cur, an)):
+                    # il tipo letto dalla chiamata ha i suoi allarmi ma non questo: vale il blocco della rete
+                    warn.append('tipo dell\'istanza %s corretto: %s invece di %s (blocco della rete Program_Alarm)'
+                                % (parts[-2], an['owner'], cur))
+                    chain[-1] = (an['owner'],) + tuple(chain[-1][1:])
+                    cur = an['owner']
+        sds = {}
+        site = None
+        if an:
+            site = (ALARM_SITES.get((an.get('pos'), an.get('inst')))
+                    or SCL_CALL_SITES.get((an.get('pos'), _norm_name(an.get('inst')))))
+        SAT_WORK[0] = 400000
+        CURRENT['not_activatable'] = False
+        SIG_NEVER[0] = False
+        CURRENT['sig'] = interp_sig(chain, site) if site else True
+        if SIG_NEVER[0]:
+            # solo avviso finche' la regola non e' verificata (Ga1900: RegTemp NoCondRaff, ManutenzionePredittiva)
+            # regola di Oscar: se mancano i collegamenti (ingresso, sensore, feedback) l'allarme non viene generato;
+            # il codice lo esprime con condizioni che senza collegamento non possono diventare vere
+            if not os.environ.get('ZNOSIGNEVER'):
+                CURRENT['not_activatable'] = True
+            warn.append('non attivabile: la condizione SIG non puo\' mai diventare vera (collegamenti mancanti)')
+        if an:
+            sd_fmt = {}
+            for tp_, fl_ in eff.values():
+                for fi_ in fl_.values():
+                    if fi_.get('sd') is not None and fi_.get('format'):
+                        sd_fmt.setdefault(fi_['sd'], fi_['format'])
+            for pin, op in an['args'].items():
+                m = re.fullmatch(r'SD_(\d+)', pin)
+                if m and op['kind'] != 'none':
+                    CURRENT['sd_fmt'] = sd_fmt.get(int(m.group(1)), '')
+                    if 'string' in CURRENT['sd_fmt'].lower():
+                        CURRENT['memo'] = {}
+                    ia = interp_operand(op, chain, site) if site else None
+                    ro_old = None
+                    if ia and any(isinstance(v_, Rt) for _, v_ in ia):
+                        # risultato parziale: si usa solo se la risoluzione classica non trova una costante
+                        ro_old = resolve_operand(op, chain, assigns, [])
+                        if ro_old['kind'] == 'const':
+                            ia = None
+                    if os.environ.get('ZDBG') and os.environ['ZDBG'] in r['name'] and not BUDGET.__setitem__(0, 10 ** 7):
+                        _fr = frames_for_chain(chain)
+                        sys.stderr.write('DBG %s %s site=%s chain=%s\n   read=%r\n' % (r['name'], op, bool(site),
+                                         [(c_[0], c_[3] if len(c_) > 3 else None) for c_ in chain],
+                                         _fr.read(op['text'], site['key']) if site and op['kind'] == 'local' else None))
+                        if os.environ.get('ZARGS'):
+                            sys.stderr.write('   ARGS %r\n' % ({k__: (v__.get('kind'), v__.get('text')) for k__, v__ in (chain[-1][1] or {}).items()},))
+                        for _n in os.environ.get('ZSTMT', '').split(','):
+                            for s__ in _fr.by_t.get(_n, []) if _n else []:
+                                sys.stderr.write('   ZST %s %s\n      G=%r\n      E=%r\n      g=%r v=%r\n' % (
+                                    _n, s__['key'], s__['guard'], s__['expr'], _fr.cond(s__['guard'], s__['key']),
+                                    [v__ for c__, v__ in _fr.eval(s__['expr'], s__['key'])]))
+                        for _n in os.environ.get('ZVARS', '').split(','):
+                            if _n:
+                                sys.stderr.write('   VAR %s = %r init=%r\n' % (_n, [v__ for c__, v__ in _fr.read(_n, site['key'])], [(v__, getattr(v__, 'init', None)) for c__, v__ in _fr.initial(_n)]))
+                        _fr.memo.clear()
+                        _v = _fr.initial(op['text'])
+                        sys.stderr.write('   INIT %r\n' % _v)
+                        for s__ in [x for x in _fr.by_t.get(op['text'], []) if x['key'] < site['key']]:
+                            _g = _fr.cond(s__['guard'], s__['key'])
+                            _nv = _fr.eval(s__['expr'], s__['key'])
+                            _m = [(F_and(_g, c), x) for c, x in _nv] + [(F_and(F_not(_g), c), x) for c, x in _v]
+                            sys.stderr.write('   STEP nv=%r sat=%r  natoms=%d G=%r\n' % (_nv, [F_sat(c) for c, x in _m], len(F_atoms(_g, set())), _g))
+                            _v = A_norm(_m)
+                            sys.stderr.write('   ->%d\n' % len(_v))
+                        for s__ in []:
+                            sys.stderr.write('   ST %s guard=%r\n      expr=%r\n      val=%r\n' % (s__['key'], _fr.cond(s__['guard'], s__['key']) if len(repr(s__['guard'])) < 300 else '...', s__['expr'], _fr.eval(s__['expr'], s__['key'])))
+                    if ia and len(ia) > 1 and CURRENT.get('sig') is not True:
+                        # solo i valori possibili quando l'allarme scatta
+                        ia_ = [(c_, v_) for c_, v_ in ia if F_sat(F_and(CURRENT['sig'], c_), 2000)]
+                        ia = ia_ or ia
+                    if ia:
+                        tl_ = _tl_of_sd(eff, int(m.group(1)))
+                        if tl_ is not None:
+                            vals_ = [v_ for _, v_ in ia if not isinstance(v_, Rt)]
+                            def _inlist(v_):
+                                try:
+                                    v_ = int(v_) if isinstance(v_, Unset) else int(str(v_).strip("'"))
+                                except ValueError:
+                                    return False
+                                return any(lo <= v_ <= hi for lo, hi, _t, _x in tlists.get(tl_, []))
+                            if vals_ and tlists.get(tl_) and not any(_inlist(v_) for v_ in vals_):
+                                # (elenco vuoto: nessun valore puo' esserci, l'incoerenza resta visibile)
+                                # valore calcolato assente dall'elenco: probabile numero calcolato a runtime
+                                # (es. PRI.NrIstanza); non lo si usa per non segnalare incoerenze false
+                                warn.append('SD_%s: valore calcolato %s non presente nell\'elenco: ignorato'
+                                            % (m.group(1), ', '.join(str(v_) for v_ in vals_)))
+                                ia = None
+                    if ia:
+                        # ordine del codice (l'interprete accumula dall'ultima assegnazione); numeri crescenti
+                        ia = list(reversed(ia))
+                        if all(isinstance(v_, (int, float)) and not isinstance(v_, bool) for _, v_ in ia):
+                            ia.sort(key=lambda cv: cv[1])
+                        if len(ia) == 1 and isinstance(ia[0][1], Rt):
+                            ro = dict(kind='runtime', text='%s (calcolata a runtime in %s)' % (op['text'], cur),
+                                      interp=True)
+                        elif len(ia) == 1:
+                            v_ = ia[0][1]
+                            ro = dict(kind='const', text='%s = %s' % (op['text'], v_), value=v_, interp=True)
+                        else:
+                            ro = dict(kind='alts', interp=True,
+                                      alts=[dict(kind='const', text=str(v_), value=v_, cond=c_) if not isinstance(v_, Rt)
+                                            else dict(kind='runtime', text='%s (runtime)' % op['text'], cond=c_)
+                                            for c_, v_ in ia],
+                                      text='%s (valori calcolati: %s)' % (op['text'], ', '.join(
+                                          repr(v_) if not isinstance(v_, Rt) else 'runtime' for _, v_ in ia)))
+                        warn.append('SD_%s = %s calcolato dal flusso dati di %s' % (
+                            m.group(1), op['text'], cur))
+                    else:
+                        ro = resolve_operand(op, chain, assigns, warn)
+                    blk_ = an.get('owner') if an.get('owner') in getinst else cur
+                    if not ro.get('interp') and ro['kind'] in ('default', 'local', 'alts') and (cur in getinst or an.get('owner') in getinst) \
+                            and 'string' not in CURRENT['sd_fmt'].lower() and name_derived(blk_, op['text']):
+                        iv = index_from_instance_name(db, parts[:-1])
+                        if iv is not None:
+                            ro = dict(kind='const', text=str(iv), value=str(iv))
+                            warn.append('SD_%s dedotto dall\'indice di istanza [%s]' % (m.group(1), iv))
+                    sds[int(m.group(1))] = ro
+        else:
+            if not CURRENT.get('srv'):        # servizi: l'uso si decide dalla regola dei comandi .Inc/.Start
+                warn.append('rete Program_Alarm %s non trovata in %s' % (parts[-1], cur))
+        # struttura HMI: se HMI_opz e' collegato il blocco usa quella esterna (LHMI ?= HMI_opz), altrimenti la
+        # propria statica HMI. Un nome di simbolo scritto nella HMI interna (es. Ret_Val di SumRifSym) mentre
+        # HMI_opz e' collegato non viene mai letto: errore di collegamento nel progetto (OMB BloccoGrandi)
+        if chain and len(chain[-1]) > 3 and chain[-1][3]:
+            fb_, args_, caller_, inst_ = chain[-1][:4]
+            ho = (args_ or {}).get('HMI_opz')
+            if ho and ho.get('kind') not in (None, 'none', 'Address'):    # NULL = non collegato
+                pre = '%s.HMI.' % inst_
+                wr = sorted({_norm_name(s_['target']['text']) for s_ in BLOCK_STMTS.get(caller_, [])
+                             if _norm_name(s_['target']['text']).startswith(pre)})
+                if wr:
+                    warn.append('collegamento HMI: %s scrive %s nella struttura HMI interna di %s, ma HMI_opz e\' '
+                                'collegato a %s e il blocco usa quella: il dato non viene letto'
+                                % (caller_, ', '.join(w_[len(pre):] for w_ in wr), inst_, ho.get('text')))
+        # nome del sensore incrociato: il blocco simbolo che porta il segnale a XPos<k> deve scrivere NomeXPos<k>
+        if chain and len(chain[-1]) > 3 and chain[-1][3]:
+            for (o_, i_, k_, b_, rv_) in RIFSYM_LINKS:
+                if o_ == chain[-1][2] and i_ == chain[-1][3] and rv_:
+                    m_ = re.search(r'NomeXPos(\d)$', _norm_name(rv_))
+                    if m_ and int(m_.group(1)) != k_:
+                        warn.append('nome sensore incrociato: il %s che porta il segnale a XPos%d scrive il nome in %s '
+                                    '(posizione %s): il riferimento nell\'allarme e\' quello dell\'altra posizione'
+                                    % (b_, k_, _norm_name(rv_), m_.group(1)))
+        # ingresso da cui il blocco ricava il simbolo (GetSymbolName) collegato tramite logica senza blocco simbolo:
+        # il riferimento allo schema non viene ricavato (regola di Oscar: ingressi diretti o RifSym/SumRifSym)
+        if chain and len(chain[-1]) > 3 and chain[-1][3]:
+            gi_ = GSN_INPUTS.get(chain[-1][0], set())
+            for (o_, i_, t_, p_, via_) in LOGIC_PINS:
+                if o_ == chain[-1][2] and i_ == chain[-1][3] and p_ in gi_ and not via_:
+                    msg_ = ('ingresso %s collegato tramite logica (contatti/rami) senza RifSym/SumRifSym: '
+                            'il riferimento allo schema non viene ricavato' % p_)
+                    if msg_ not in warn:
+                        warn.append(msg_)
+        # nomi: parola della posizione (elenco dei tipi a coppie) vs nome del sensore collegato (solo informativo)
+        if site and sds and not os.environ.get('ZNONAMECHK'):
+            try:
+                _check_position_names(chain, site, eff, tlists, warn)
+            except Exception:
+                pass
+        # gestori di elettrovalvole tipo PosEV: i bit di configurazione oXPos1Pr/oXPos2Pr dicono se il
+        # sensore di posizione esiste; senza sensore la posizione e' a tempo e il relativo allarme non c'e'
+        if site and sds:
+            sds_full = {k_: (dict(v_, alts=list(v_['alts'])) if v_.get('kind') == 'alts' else v_) for k_, v_ in sds.items()}
+            _drop_absent_positions(chain, site, sds, warn)
+        CURRENT['cpu'] = cpu_names.get(r.get('cpu_obj'))
+        tpl, fields = eff.get(base_lc, (None, {}))
+        text = fill_template(tpl, fields, sds, tlists, base_lc) if tpl is not None else None
+        if not (site and sds):
+            sds_full = sds
+        combos = expand_variants(sds)
+        # varianti escluse (posizione senza sensore, allarme non generabile): elencate a parte, in modo uniforme
+        excluded = []
+        if tpl is not None:
+            kept_ = set()
+            if not CURRENT.get('not_activatable'):
+                kept_ = {fill_template(tpl, fields, cb, tlists, base_lc) for cb in combos}
+            for cb in expand_variants(sds_full):
+                t_ = fill_template(tpl, fields, cb, tlists, base_lc)
+                if t_ not in kept_ and t_ not in excluded:
+                    excluded.append(t_)
+        if CURRENT.get('not_activatable') and not os.environ.get('ZKEEPNAVAR'):
+            combos = [sds]      # allarme non generato: nessuna variante (come le posizioni senza sensore)
+        variants = []
+        if tpl is not None and len(combos) > 1:
+            for cb in combos:
+                vt = {}
+                for lc in sorted(l for l in proj_lcids if l is not None):
+                    if lc in eff:
+                        vt[lang_name(lc)] = fill_template(eff[lc][0], eff[lc][1], cb, tlists, lc)
+                t_ = fill_template(tpl, fields, cb, tlists, base_lc)
+                if any(v_['text'] == t_ and v_['texts_by_language'] == vt for v_ in variants):
+                    continue
+                variants.append(dict(text=t_, texts_by_language=vt))
+            if len(variants) == 1:
+                variants = []
+        by_lang, missing = {}, []
+        for lc in sorted(l for l in proj_lcids if l is not None):
+            if lc in eff:
+                tp, fl = eff[lc]
+                by_lang[lang_name(lc)] = fill_template(tp, fl, sds, tlists, lc)
+            else:
+                by_lang[lang_name(lc)] = None
+                missing.append(lang_name(lc))
+        if missing and tpl is not None:
+            warn.append('testo non tradotto in: %s' % ', '.join(missing))
+        # avvisi gia' verificati dall'utente (file --verificati): restano visibili ma marcati, e solo se identici
+        vkey = '%s|%s|%s' % (cpu_names.get(r.get('cpu_obj')), db, r['name'])
+        verified = [w_ for w_ in warn if w_ in VERIFIED.get(vkey, {})]
+        out.append(dict(
+            variants_excluded=excluded,
+            warnings_verified=verified,
+            warnings_verified_notes={w_: VERIFIED[vkey][w_] for w_ in verified},
+            cpu=cpu_names.get(r.get('cpu_obj')), instance=r['name'], number=r['number'], db=db, fb=fb,
+            fb_alarm=cur, called=called, activatable=not CURRENT.get('not_activatable'),
+            alarm_type=t.get('name') or r['name'].split('\\')[-1], class_abbr=abbr, class_name=cname or abbr,
+            ack=ack, priority=prio, base_language=lang_name(base_lc) if base_lc else None,
+            text_template=tpl, text=text, variants=variants, override=bool(over),
+            values={str(k): v['text'] for k, v in sorted(sds.items())},
+            texts_by_language=by_lang, warnings=warn))
+    out.sort(key=lambda x: (x['cpu'] or '', x['number'] is None, x['number']))
+    return dict(perimetro='allarmi di programma; esclusi allarmi di sistema, degli oggetti tecnologici e automatici S7-GRAPH',
+                cpus=[cpu_names[c] for c in cpu_ids],
+                excluded_technology_object_alarms=len(excluded_to),
+                excluded_graph_alarms=len(excluded_graph),
+                base_language=lang_name(proj_base) if proj_base else None,
+                languages=[lang_name(l) for l in sorted(l for l in proj_lcids if l is not None)],
+                languages_source=('scelte dall\'utente' if LANG_OVERRIDE else
+                                  plang['source'] if plang else 'testi (lingue del progetto non trovate)'),
+                editing_language=lang_name(plang['editing']) if plang and plang.get('editing') else None,
+                inactive_text_languages=[lang_name(l) for l in sorted(text_lcids - proj_lcids)],
+                alarms=out)
+
+
+# =========================================================================== modello di chiamate
+# Tabelle di identificatori (IdentXmlPart), reti KOP (FlgNet), sorgenti SCL (SCLSource)
+IDENT_RE = re.compile(rb'<IdentXmlPart [^>]*>(.*?)</IdentXmlPart>', re.S)
+FLG_RE = re.compile(rb'<FlgNet [^>]*>.*?</FlgNet>', re.S)
+SCL_RE = re.compile(rb'<SCLSource .*?</SCLSource>', re.S)
+BASE64_NOTE = None
+
+
+def _noxmlns(b):
+    return re.sub(rb' xmlns(:\w+)?="[^"]*"', b'', b.replace(b'\xef\xbb\xbf', b''))
+
+
+def _unesc(s):
+    return re.sub(r'_x([0-9A-Fa-f]{4})_', lambda m: chr(int(m.group(1), 16)), s)
+
+
+def parse_ident_docs(E):
+    """Ritorna lista di gruppi; ogni gruppo = {rid: entry}. Un nuovo gruppo inizia quando un RID si ripete."""
+    groups, cur, curset = [], {}, set()
+    for m in IDENT_RE.finditer(E):
+        try:
+            root = ET.fromstring(b'<r>' + _noxmlns(m.group(0)) + b'</r>')
+        except ET.ParseError:
+            continue
+        doc = root[0]
+        entries = []
+        for el in doc:
+            idel = el.find('ID')
+            if idel is None:
+                continue
+            rid = int(idel.get('RID', '-1'))
+            e = dict(kind=el.tag.split('}')[-1], rid=rid, name=idel.get('N', ''), S=idel.get('S'),
+                     cs=[(int(c.get('NID')), int(c.get('UID')), c.get('AK')) for c in idel.iter('C')])
+            aos = [a.get('N') for a in el.iter('AO')]
+            if e['kind'] in ('GlobalAccess', 'InterfaceAccess'):
+                aol = []
+                for a in el.iter('AO'):
+                    td = a.find('TD')
+                    try:
+                        aol.append((a.get('N'), int(a.get('BO', '-1')), int(a.get('BS', '-1')),
+                                    td.get('T') if td is not None else None))
+                    except ValueError:
+                        pass
+                e['aol'] = aol
+            if e['kind'] in ('GlobalAccess', 'InterfaceAccess', 'MultInstAccess'):
+                e['path'] = [a for a in aos if a]
+                tds = [t.get('T') for t in el.iter('TD')]
+                e['type'] = tds[0] if tds else None
+            if e['kind'] in ('GlobalAccess', 'InterfaceAccess'):
+                ssd = el.find('.//SSD')
+                e['sect'] = ssd.get('S') if ssd is not None else None
+                try:
+                    e['ssd_ao'] = int(ssd.get('AO')) if ssd is not None and ssd.get('AO') else None
+                except ValueError:
+                    e['ssd_ao'] = None
+                e['ridi'] = [a.get('RIDI') or None for a in el.iter('AO')]   # RID dell'indice di ogni livello
+            if e['kind'] in ('LiteralConstant', 'NamedValue', 'GlobalConstant', 'UserConstant'):
+                cb = el.find('.//CB')
+                if cb is not None:
+                    e['ctype'] = cb.get('T')
+                    e['value'] = _unesc(cb.get('SV')) if cb.get('SV') else cb.get('V')
+            if e['kind'] in ('FBBlock', 'FCBlock', 'AufDBBlock', 'DepDBBlock', 'Instruction'):
+                pass
+            entries.append(e)
+        if not entries:
+            continue
+        rids = {e['rid'] for e in entries}
+        if rids & curset:
+            groups.append(cur)
+            cur, curset = {}, set()
+        for e in entries:
+            cur[e['rid']] = e
+        curset |= rids
+    if cur:
+        groups.append(cur)
+    return groups
+
+
+def block_heads(E, limit=None):
+    """[(pos, nome, tipo)] dei record di blocco (FB/FC/OB/DB). Le stringhe sono prefissate da lunghezza+1.
+    Il nome segue il tipo (DB di istanza), oppure sta dopo il commento del blocco (blocchi di Software Unit),
+    oppure precede il tipo (OB Main)."""
+    heads = []
+    ident = re.compile(rb'[A-Za-z_][A-Za-z0-9_\.]*$')
+    typ = re.compile(rb'(?:OB|FB|FC|DB)(?:\.[A-Za-z]+)?$')
+    name_re = re.compile(rb'([\x04-\x60])([A-Za-z_][A-Za-z0-9_\.]*)')
+
+    def pstr_at(p):
+        n = E[p]
+        if n < 2 or p + n > len(E):
+            return None, p
+        return E[p + 1:p + n], p + n
+
+    # A: <tipo> ... <nome>
+    for m in re.finditer(rb'[\x03-\x10](?=(?:OB|FB|FC|DB))', E):
+        t, p2 = pstr_at(m.start())
+        if t is None or not typ.match(t):
+            continue
+        seg = E[p2:p2 + 200]
+        for k in name_re.finditer(seg):
+            if len(k.group(2)) == k.group(1)[0] - 1 and len(k.group(2)) >= 3:
+                if not k.group(2).endswith(b'Folder'):
+                    heads.append((m.start(), k.group(2).decode(), t.decode()))
+                break
+    # B: 01 01 <nome><tipo>  (OB.ProgramCycle ...)
+    for m in re.finditer(rb'\x01\x01(?=[\x02-\x40][A-Za-z_])', E):
+        nm, p2 = pstr_at(m.start() + 2)
+        if nm is None or not ident.match(nm):
+            continue
+        t, p3 = pstr_at(p2)
+        if t and typ.match(t):
+            heads.append((m.start(), nm.decode(), t.decode()))
+    heads.sort()
+    return heads
+
+
+def network_owner_map(E, heads):
+    """{id oggetto rete: nome blocco} - le reti sono elencate nel record del blocco che le contiene"""
+    owners = {}
+    pat = re.compile(rb'[\x10\x16]\x22\x00(....)\x00{4}', re.S)
+    for i, (pos, name, typ) in enumerate(heads):
+        if typ[:2] not in ('OB', 'FB', 'FC'):
+            continue
+        end = heads[i + 1][0] if i + 1 < len(heads) else len(E)
+        end = min(end, pos + 20000)
+        for m in pat.finditer(E, pos, end):
+            owners.setdefault(U32.unpack(m.group(1))[0], name)
+    return owners
+
+
+BLOCK_OWN = {}   # id proprio del blocco -> nome (riempito da build_model)
+OWN_ANY_RE = re.compile(rb'\xff.{32}.{2,4}.\x10.\x00(....)\x00{4}', re.S)
+
+
+def block_own_ids(E, heads_list):
+    """{id proprio dell'oggetto blocco: nome}: intestazione oggetto (ff + 32 byte + .. <id>) prima del nome."""
+    res = {}
+    for pos, name, typ in heads_list:
+        if typ[:2] not in ('OB', 'FB', 'FC'):
+            continue
+        ms = list(OWN_ANY_RE.finditer(E, max(0, pos - 700), pos))
+        if ms:
+            res.setdefault(U32.unpack(ms[-1].group(1))[0], name)
+    return res
+
+
+_BLOCK_NAME_CACHE = {}
+
+
+def block_name_by_id(E, oid):
+    """Nome di un blocco dal suo record: intestazione oggetto con l'id, poi tipo '<len>FB'/'FC'/'OB',
+    poi '<len>Nome' seguito da '"'. None se non e' un blocco o il nome non e' leggibile (blocchi di libreria)."""
+    if oid in _BLOCK_NAME_CACHE:
+        return _BLOCK_NAME_CACHE[oid]
+    nm = None
+    pat = re.compile(rb'\xff.{32}.{2,4}.\x10.\x00' + re.escape(U32.pack(oid)) + rb'\x00{4}', re.S)
+    m = pat.search(E)
+    if m:
+        seg = E[m.end():m.end() + 1500]
+        t = re.search(rb'\x03(?:FB|FC|OB)', seg)
+        if t:
+            x = re.search(rb'([\x02-\x60])([A-Za-z_][A-Za-z0-9_\.]*)"', seg[t.end():t.end() + 300])
+            if x and len(x.group(2)) == x.group(1)[0] - 1:
+                nm = x.group(2).decode()
+            else:
+                # V20 (SLB2500): il nome non e' seguito da '"' (es. 03 'FB' 0d 'Allarmi_BOOL' 'IH'...):
+                # stringa con prefisso di lunghezza subito dopo il tipo
+                x = re.match(rb'([\x04-\x60])([A-Za-z_][A-Za-z0-9_\.]{2,})', seg[t.end():t.end() + 100])
+                if x and len(x.group(2)) >= x.group(1)[0] - 1:
+                    nm = x.group(2)[:x.group(1)[0] - 1].decode()
+    _BLOCK_NAME_CACHE[oid] = nm
+    return nm
+
+
+def doc_owner(E, pos, heads):
+    """Blocco a cui appartiene il documento (rete KOP o sorgente SCL) che inizia in pos.
+    1) l'intestazione del documento cita l'ID proprio del blocco; 2) riserva: mappa rete -> blocco."""
+    hdr = E[max(0, pos - 900):pos]
+    if not os.environ.get('ZNOSELF'):
+        # 0) ID proprio del documento (intestazione oggetto ff + 32 byte + .. <id>): i documenti di un blocco hanno
+        #    ID subito successivi a quello del blocco (es. Raddr_Powerell_PN_Pulse 0xebc10 -> rete 0xebc14).
+        #    Il riferimento 4a 20 puo' invece citare il blocco precedente nel file (SLB2500, V20).
+        ms = list(OWN_ANY_RE.finditer(hdr))
+        if ms:
+            sid = U32.unpack(ms[-1].group(1))[0]
+            for k in range(1, 9):
+                if sid - k in BLOCK_OWN:
+                    return BLOCK_OWN[sid - k]
+    ids = [U32.unpack(x)[0] for x in re.findall(rb'\x10\x22\x00(....)\x00{4}', hdr, re.S)]
+    for i in reversed(ids):
+        if i in BLOCK_OWN:
+            return BLOCK_OWN[i]
+    for i in reversed(ids):
+        nm = block_name_by_id(E, i)
+        if nm:
+            BLOCK_OWN[i] = nm
+            return nm
+    # riferimento al blocco proprietario (4a 20 .. 01 10 22 00 <id>) senza nome leggibile: proprietario ignoto
+    own = re.findall(rb'\x4a\x20..\x01\x10\x22\x00(....)\x00{4}', hdr, re.S)
+    if own:
+        return 'blocco#%x' % U32.unpack(own[-1])[0]
+    pars = doc_parent_ids(E, pos)
+    return next((heads[p] for p in reversed(pars) if p in heads), None)
+
+
+def doc_parent_ids(E, pos):
+    hdr = E[max(0, pos - 700):pos]
+    return [v for v in (U32.unpack(x)[0] for x in re.findall(rb'\x10\x22\x00(....)', hdr, re.S)) if v]
+
+
+def operand_text(e):
+    if e is None:
+        return dict(kind='none', text='(non collegato)')
+    k = e['kind']
+    if k == 'LiteralConstant':
+        return dict(kind='const', text=str(e.get('value')), value=e.get('value'), ctype=e.get('ctype'))
+    if k in ('NamedValue', 'GlobalConstant', 'UserConstant') and e.get('value') is not None:
+        # costante utente (es. CarManip_DisSal = 2001)
+        return dict(kind='const', text=e.get('name') or str(e.get('value')), value=e.get('value'),
+                    ctype=e.get('ctype'), constname=e.get('name'))
+    if k == 'GlobalAccess':
+        return dict(kind='global', text='.'.join(e['path']))
+    if k == 'InterfaceAccess':
+        return dict(kind='local', text='.'.join(e['path']))
+    if k == 'MultInstAccess':
+        return dict(kind='multiinst', text='.'.join(e['path']) or e['name'])
+    return dict(kind=k, text=e.get('name') or '')
+
+
+WIN = 6
+
+
+def _view(groups, gi, w=WIN):
+    """vista fusa dei gruppi vicini a gi (i piu' vicini hanno priorita')"""
+    v = {}
+    order = sorted(range(max(0, gi - w), min(len(groups), gi + w + 1)), key=lambda j: (abs(j - gi), j))
+    for j in reversed(order):
+        v.update(groups[j])
+    v.update(groups[gi])
+    return v
+
+
+def find_group(groups, pairs):
+    """pairs = [(rid, uid)] -> lista di (vista, nid) coerenti. I depositi possono essere spezzati
+    (documenti riscritti): ogni coppia puo' stare in un gruppo vicino a quello ancora."""
+    res = []
+    del FIND_GI[:]
+    if not pairs:
+        return res
+    r0, u0 = pairs[0]
+    for gi, g in enumerate(groups):
+        e = g.get(r0)
+        if e is None:
+            continue
+        for nid in {c[0] for c in e['cs'] if c[1] == u0}:
+            ok = True
+            exact = {r0: e}
+            for rid, uid in pairs[1:]:
+                found = False
+                for j in sorted(range(max(0, gi - WIN), min(len(groups), gi + WIN + 1)), key=lambda j: abs(j - gi)):
+                    e2 = groups[j].get(rid)
+                    if e2 is not None and any(c[0] == nid and c[1] == uid for c in e2['cs']):
+                        found = True
+                        exact[rid] = e2
+                        break
+                if not found:
+                    ok = False
+                    break
+            if ok:
+                # le voci che citano proprio questa rete (NID, UID) valgono piu' di quelle dei gruppi vicini
+                # con lo stesso RID (es. Comipont, zona Lavoro: RID 36/43 presi dal blocco F M_SEND)
+                v_ = _view(groups, gi)
+                v_.update(exact)
+                res.append((v_, nid))
+                FIND_GI.append(gi)
+    return res
+
+
+FIND_GI = []
+
+
+def parse_flgnets(E, groups, heads):
+    """calls: lista di dict(owner, callee, inst, args{pin: operando})"""
+    calls, items, alts_ = [], [], []
+    for m in FLG_RE.finditer(E):
+        x = _noxmlns(m.group(0))
+        try:
+            root = ET.fromstring(x)
+        except ET.ParseError:
+            continue
+        pos = m.start()
+        owner = doc_owner(E, pos, heads)
+        parts = root.find('Parts')
+        wires = root.find('Wires')
+        if parts is None:
+            continue
+        pairs, byuid = [], {}
+        for p in parts:
+            tag = p.tag.split('}')[-1]
+            uid = int(p.get('UId'))
+            rid = p.get('RefId')
+            byuid[uid] = (tag, rid, p)
+            if rid is not None and tag in ('ORef', 'CRef', 'LRef'):
+                pass
+            if rid is not None and tag == 'ORef':
+                pairs.append((int(rid), uid))
+            if rid is not None and tag == 'LRef' and not os.environ.get('ZNOLREF'):
+                pairs.append((int(rid), uid))       # istruzione (TON, GetSymbolName...): voce esatta della rete
+            for ch in p:
+                ct = ch.tag.split('}')[-1]
+                if ct in ('CodeBlock', 'Instance') and ch.get('RefId') is not None:
+                    pairs.append((int(ch.get('RefId')), int(ch.get('UId'))))
+                    byuid[int(ch.get('UId'))] = (ct, ch.get('RefId'), ch)
+        cand = find_group(groups, pairs)
+        if not cand:
+            continue
+        g, nid = cand[0]
+        items.append((pos, owner, FIND_GI[0] if FIND_GI else None, parts, wires, byuid, g, nid))
+        alts_.append(list(zip(list(FIND_GI), cand)))
+    # tabella ambigua (piu' gruppi compatibili): si sceglie quella delle reti vicine non ambigue
+    for k_ in range(len(items)):
+        if len(alts_[k_]) < 2:
+            continue
+        gis = [gi for gi, _ in alts_[k_]]
+        near = None
+        for d_ in range(1, 40):
+            for j in (k_ - d_, k_ + d_):
+                if 0 <= j < len(items) and len(alts_[j]) == 1 and alts_[j][0][0] in gis:
+                    near = alts_[j][0][0]
+                    break
+            if near is not None:
+                break
+        if near is not None and near != items[k_][2]:
+            gi_, (g_, nid_) = next(x for x in alts_[k_] if x[0] == near)
+            it = items[k_]
+            items[k_] = (it[0], it[1], gi_, it[3], it[4], it[5], g_, nid_)
+    # reti senza proprietario riconoscibile dall'intestazione (documenti spezzati): il blocco delle altre reti
+    # che usano la stessa tabella di identificatori
+    og = {}
+    for it in items:
+        if it[1] and not str(it[1]).startswith('blocco#') and it[2] is not None:
+            og.setdefault(it[2], {})
+            og[it[2]][it[1]] = og[it[2]].get(it[1], 0) + 1
+    for k_, it in enumerate(items):
+        # proprietario isolato in una tabella usata quasi solo da un altro blocco (prima rete di un blocco
+        # attribuita al blocco precedente): vale il blocco dominante
+        if it[1] and it[2] in og and og[it[2]].get(it[1], 0) == 1 and len(og[it[2]]) > 1:
+            dom = max(og[it[2]], key=lambda o_: og[it[2]][o_])
+            if dom != it[1] and og[it[2]][dom] >= 5:
+                items[k_] = (it[0], dom,) + it[2:]
+                continue
+        if it[1] is not None and str(it[1]).startswith('blocco#') and it[2] in og and len(og[it[2]]) == 1:
+            # blocco senza nome leggibile che usa la tabella di un blocco con nome: e' quello
+            items[k_] = (it[0], next(iter(og[it[2]])),) + it[2:]
+            continue
+        if it[1] is None and it[2] in og:
+            if len(og[it[2]]) == 1:
+                items[k_] = (it[0], next(iter(og[it[2]])),) + it[2:]
+                continue
+            # piu' blocchi nella stessa tabella: quello delle reti adiacenti (prima e dopo) se coincidono
+            prv = next((x[1] for x in reversed(items[:k_]) if x[2] == it[2] and x[1]), None)
+            nxt = next((x[1] for x in items[k_ + 1:] if x[2] == it[2] and x[1]), None)
+            if prv and (nxt is None or nxt == prv):
+                items[k_] = (it[0], prv,) + it[2:]
+    for (pos, owner, gi_, parts, wires, byuid, g, nid) in items:
+        try:
+            kop_compile(owner, pos, parts, wires, g)
+        except Exception as ex_:          # una rete non interpretabile non deve fermare l'estrazione
+            pass
+        try:
+            _rifsym_wiring(owner, parts, wires, g)
+        except Exception:
+            pass
+        # pin -> operando
+        con = {}
+        if wires is not None:
+            for w in wires:
+                ocon = [int(c.get('UId')) for c in w if c.tag.endswith('OCon')]
+                pcon = [(int(c.get('UId')), c.get('PinName')) for c in w if c.tag.endswith('PCon')]
+                for ou in ocon:
+                    for (pu, pin) in pcon:
+                        con.setdefault(pu, {})[pin] = ou
+        for p in parts:
+            tag = p.tag.split('}')[-1]
+            if tag == 'Part' and p.get('Gate') in ('Move', 'S_Move'):
+                # MOVE: in -> out/out1..outN (assegnazione di una variabile, es. Temp usata come SD_n)
+                uid = int(p.get('UId'))
+                args = {}
+                for pin, ou in con.get(uid, {}).items():
+                    t = byuid.get(ou)
+                    if t is not None and t[0] == 'ORef':
+                        args[pin] = operand_text(g.get(int(t[1])) if t[1] is not None else None)
+                src = args.get('in')
+                for pin, op in args.items():
+                    if pin != 'in' and src is not None:
+                        calls.append(dict(owner=owner, lang='KOP', callee='MOVE', inst_kind=None, inst=None,
+                                          args={'in': src, 'out': op}, nid=nid, pos=pos))
+                continue
+            if tag not in ('CRef', 'LRef', 'Call'):
+                continue
+            uid = int(p.get('UId'))
+            code = p.find('CodeBlock')
+            inst = p.find('Instance')
+            callee = None
+            if code is not None and code.get('RefId') is not None:
+                callee = g.get(int(code.get('RefId')))
+            elif tag == 'LRef' and p.get('RefId') is not None:
+                callee = g.get(int(p.get('RefId')))
+            instent = g.get(int(inst.get('RefId'))) if inst is not None and inst.get('RefId') else None
+            args = {}
+            for pin, ou in con.get(uid, {}).items():
+                t = byuid.get(ou)
+                if t is None or t[0] != 'ORef':
+                    continue
+                ent = g.get(int(t[1])) if t[1] is not None else None
+                args[pin] = operand_text(ent)
+            CALL_POS[id(args)] = (pos, 10 ** 6)     # posizione della chiamata (fine della rete)
+            calls.append(dict(owner=owner, lang='KOP', callee=callee['name'] if callee else None,
+                              inst_kind=instent['kind'] if instent else None,
+                              inst=(instent['name'] if instent and instent['kind'] != 'MultInstAccess'
+                                    else ((instent['name'] if '[' in (instent['name'] or '') else instent['path'][0]) if instent else None)),
+                              args=args, pos=pos))
+    return calls
+
+
+LOGIC_PINS = []      # (blocco, istanza, tipo chiamato, ingresso, blocco simbolo o None): ingresso collegato a logica
+GSN_INPUTS = {}      # tipo di blocco -> ingressi letti con GetSymbolName (per il riferimento allo schema)
+
+
+def build_gsn_inputs():
+    GSN_INPUTS.clear()
+
+    def walk(a, acc, depth=0):
+        if not isinstance(a, tuple) or depth > 60:
+            return
+        if a and a[0] == 'sym' and isinstance(a[1], dict) and a[1].get('kind') == 'local':
+            acc.add(_norm_name(a[1]['text']).split('.')[0])
+        for x in a[1:]:
+            if isinstance(x, tuple):
+                walk(x, acc, depth + 1)
+    for blk, sts in BLOCK_STMTS.items():
+        acc = set()
+        for s_ in sts:
+            walk(s_['expr'], acc)
+        ins = {k for k, v in BLOCK_IDENT.get(blk, {}).items() if v[1] in ('I', None)}
+        acc = {a for a in acc if a in ins or not ins}
+        if acc:
+            GSN_INPUTS[blk] = acc
+
+
+RIFSYM_LINKS = []    # (blocco, istanza, k, nome blocco simbolo, Ret_Val) : il segnale del blocco simbolo arriva a XPos<k>
+
+
+def _rifsym_wiring(owner, parts, wires, g):
+    """In una rete KOP: per ogni ingresso XPos<k> di una chiamata, risale il filo (NOT, contatti) fino all'ENO di un
+    RifSym/SumRifSym e registra dove quel blocco scrive il nome (Ret_Val)."""
+    if wires is None:
+        return
+    info, src = {}, {}
+    for p in parts:
+        if p.get('UId') is None:
+            continue
+        nm = None
+        if p.tag in ('CRef', 'Call'):
+            cb = p.find('CodeBlock')
+            e = g.get(int(cb.get('RefId'))) if cb is not None and cb.get('RefId') else None
+            nm = e['name'] if e else None
+        inst = p.find('Instance')
+        ie = g.get(int(inst.get('RefId'))) if inst is not None and inst.get('RefId') else None
+        info[int(p.get('UId'))] = (p.tag, p.get('Gate'), nm, ie)
+    outs = {}
+    for w in wires:
+        ch = list(w)
+        if not ch:
+            continue
+        s0 = ch[0]
+        for k in ch[1:]:
+            if k.tag == 'PCon' and s0.tag == 'PCon':
+                src[(int(k.get('UId')), k.get('PinName'))] = (int(s0.get('UId')), s0.get('PinName'))
+            if k.tag == 'OCon' and s0.tag == 'PCon':
+                outs[(int(s0.get('UId')), s0.get('PinName'))] = int(k.get('UId'))
+    # ingressi delle chiamate collegati a una logica (filo da un altro elemento della rete)
+    for (uid, pin), (su, sp) in list(src.items()):
+        t = info.get(uid)
+        if not t or not t[3] or not t[2] or pin in ('en',):
+            continue
+        def trace(cur, cpin, depth=0):
+            # risale NOT/contatti; per un O tutti i rami devono partire da un blocco simbolo
+            if depth > 12:
+                return None
+            ti = info.get(cur)
+            if ti is None:
+                return None
+            if ti[2] and ti[2].split('.')[-1] in ('RifSym', 'SumRifSym') and cpin == 'eno':
+                return ti[2].split('.')[-1]
+            if ti[1] in ('Not', 'Contact') and (cur, 'in') in src:
+                return trace(*src[(cur, 'in')], depth=depth + 1)
+            if ti[1] == 'O':
+                ins = [v for (u_, p_), v in src.items() if u_ == cur and (p_ or '').startswith('in')]
+                res = [trace(*v, depth=depth + 1) for v in ins]
+                return res[0] if ins and all(res) else None
+            return None
+        via = trace(su, sp)
+        ie = t[3]
+        iname = ie['name'] if ie['kind'] != 'MultInstAccess' else (ie.get('path') or [ie['name']])[0]
+        LOGIC_PINS.append((owner, iname or '.'.join(ie.get('path') or []), t[2], pin, via))
+    for (uid, pin), (su, sp) in list(src.items()):
+        t = info.get(uid)
+        m = re.fullmatch(r'XPos(\d)', pin or '')
+        if not t or not m or not t[3]:
+            continue
+        cur, cpin, steps = su, sp, 0
+        while steps < 10:
+            steps += 1
+            ti = info.get(cur)
+            if ti is None:
+                break
+            if ti[2] and ti[2].split('.')[-1] in ('RifSym', 'SumRifSym') and cpin == 'eno':
+                ou = outs.get((cur, 'Ret_Val'))
+                op = info.get(ou)
+                rv = None
+                if ou is not None:
+                    for p in parts:
+                        if p.get('UId') == str(ou) and p.get('RefId'):
+                            rv = operand_text(g.get(int(p.get('RefId'))))['text']
+                ie = t[3]
+                iname = ie['name'] if ie['kind'] != 'MultInstAccess' else (ie.get('path') or [ie['name']])[0]
+                RIFSYM_LINKS.append((owner, iname or '.'.join(ie.get('path') or []), int(m.group(1)),
+                                     ti[2].split('.')[-1], rv))
+                break
+            if ti[1] in ('Not', 'Contact') and (cur, 'in') in src:
+                cur, cpin = src[(cur, 'in')]
+                continue
+            break
+
+
+def _scl_expr(el):
+    toks = []
+    for n in el.iter():
+        t = n.tag
+        if t == 'SymVa':
+            toks.append(n.get('ODN') or '')
+        elif t == 'Dot':
+            toks.append('.')
+        elif t == 'Const':
+            toks.append(n.get('TE') or '')
+    return ''.join(toks)
+
+
+# --------------------------------------------------------------------------- assegnazioni SCL e valutazione
+SCL_ASSIGNS = {}        # (blocco, destinazione) -> [dict(rhs=Element, cond=bool)]
+GETINST = set()         # blocchi che usano GetInstanceName/GetSymbolName
+DB_DBNAMES = set()      # nomi dei DB del progetto
+SCL_ASSIGNS_BY_TARGET = {}
+CONTROL_SI = ('If', 'Case', 'For', 'While', 'Rep', 'Elsif', 'Else')
+
+
+def collect_scl_assigns(rs, owner):
+    """Assegnazioni `dest := espressione;` (Statement SI="STAss") di un sorgente SCL.
+    cond=True se l'assegnazione sta dentro IF/CASE/FOR/WHILE/REPEAT."""
+    parent = {c: p for p in rs.iter() for c in p}
+    for st in rs.iter('Statement'):
+        if st.get('SI') != 'STAss':
+            continue
+        exprs = [c for c in st if c.tag == 'Expression']
+        if len(exprs) < 2:
+            continue
+        target = _scl_expr(exprs[0]).replace('"', '').replace('#', '')
+        cond, a = False, parent.get(st)
+        while a is not None:
+            if a.tag == 'Statement' and any(k in (a.get('SI') or '') for k in CONTROL_SI):
+                cond = True
+                break
+            if a.tag in ('IfSt', 'CaseSt', 'ForSt', 'WhileSt', 'RepSt', 'Then', 'Else', 'Elsif'):
+                cond = True
+                break
+            a = parent.get(a)
+        rec = dict(rhs=exprs[1], cond=cond, owner=owner, target=target)
+        SCL_ASSIGNS.setdefault((owner, target), []).append(rec)
+        SCL_ASSIGNS_BY_TARGET.setdefault(target, []).append(rec)
+
+
+SCL_OPS = {'OpPl': '+', 'OpMi': '-', 'OpMu': '*', 'OpDi': '/', 'OpMod': 'MOD'}
+
+
+def scl_const(te):
+    te = (te or '').strip()
+    m = re.fullmatch(r'(?:[A-Za-z_]+#)?(16|8|2)#([0-9A-Fa-f_]+)', te)
+    if m:
+        return int(m.group(2).replace('_', ''), int(m.group(1)))
+    te = re.sub(r'^[A-Za-z_]+#', '', te).replace('_', '')
+    try:
+        return int(te)
+    except ValueError:
+        try:
+            return float(te)
+        except ValueError:
+            return te.strip("'") if te.startswith("'") else None
+
+
+def scl_eval(el, lookup, depth=0):
+    """Valuta un'espressione SCL (albero XML) con aritmetica intera/reale e conversioni *_TO_*.
+    lookup(nome) -> valore o None. Ritorna None se non valutabile."""
+    if el is None or depth > 40:
+        return None
+    if el.get('SI') in ('ExprDot', 'ExprInd') or any(c.tag in ('Dot', 'BoxO') for c in el
+                                                      if c.tag != 'SymVa') and el.find('Dot') is not None and el.find('Expression') is not None:
+        pth = scl_ref_path(el, lookup)
+        if pth:
+            return lookup(pth)
+    items, ch, i = [], list(el), 0
+    while i < len(ch):
+        c, t = ch[i], ch[i].tag
+        if t == 'Expression':
+            items.append(scl_eval(c, lookup, depth + 1))
+        elif t == 'SymVa':
+            parts, j = [c.get('ODN') or ''], i + 1
+            while j + 1 < len(ch) and ch[j].tag == 'Dot' and ch[j + 1].tag == 'SymVa':
+                parts.append(ch[j + 1].get('ODN') or '')
+                j += 2
+            items.append(lookup('.'.join(p.replace('#', '').replace('"', '') for p in parts)))
+            i = j
+            continue
+        elif t == 'Const':
+            items.append(scl_const(c.get('TE')))
+        elif t == 'FctCa':
+            sub = c.find('Sub')
+            nm = (sub.get('ODN') or '') if sub is not None else ''
+            ex = c.find('.//Param/Expression')
+            v = scl_eval(ex, lookup, depth + 1) if ex is not None else None
+            if re.fullmatch(r'[A-Z]+_TO_[A-Z]+', nm) and isinstance(v, (int, float)):
+                v = int(v) if re.search(r'_TO_(U?S?D?L?INT|BYTE|WORD|DWORD)$', nm) else v
+            elif nm.upper() in ('TRUNC', 'ROUND') and isinstance(v, (int, float)):
+                v = int(v) if nm.upper() == 'TRUNC' else int(round(v))
+            elif not re.fullmatch(r'[A-Z]+_TO_[A-Z]+', nm):
+                v = None
+            items.append(v)
+        elif t in SCL_OPS:
+            items.append(SCL_OPS[t])
+        i += 1
+    if not items:
+        return None
+    v = items[0]
+    k = 1
+    while k + 1 < len(items):
+        op, r = items[k], items[k + 1]
+        if not isinstance(v, (int, float)) or not isinstance(r, (int, float)):
+            return None
+        if op == '+':
+            v = v + r
+        elif op == '-':
+            v = v - r
+        elif op == '*':
+            v = v * r
+        elif op == '/':
+            if r == 0:
+                return None
+            v = v // r if isinstance(v, int) and isinstance(r, int) else v / r
+        elif op == 'MOD':
+            v = v % r if r else None
+        else:
+            return None
+        k += 2
+    if len(items) % 2 == 0:
+        return None
+    return v
+
+
+def parse_scl(E, groups, heads):
+    calls = []
+    for m in SCL_RE.finditer(E):
+        x = _noxmlns(m.group(0))
+        try:
+            root = ET.fromstring(x)
+        except ET.ParseError:
+            continue
+        pos = m.start()
+        owner = doc_owner(E, pos, heads)
+        syms = {}
+        for s in (root.find('Symbols') if root.find('Symbols') is not None else []):
+            syms[s.get('SymID')] = s
+        # gruppo: RefId delle istanze/blocchi
+        okkinds = dict(FBBlock=('FBBlock', 'FCBlock'), BlockInterface=('BlockInterfaceInfo',),
+                       Instance=('MultInstAccess', 'AufDBBlock'), DBBlock=('DepDBBlock', 'AufDBBlock'),
+                       GlobalStructuredTag=('GlobalAccess',))
+        need = [(int(s.get('RefId')), s.tag) for s in syms.values() if s.get('RefId')]
+        if not need:
+            continue
+
+        def score(g):
+            return sum(1 for r, t in need if r in g and (t not in okkinds or g[r]['kind'] in okkinds[t]))
+        best = max(range(len(groups)), key=lambda gi: score(groups[gi])) if groups else None
+        if best is None:
+            continue
+        g = _view(groups, best)
+        if score(g) < 0.9 * len(need):
+            continue
+        rs = root.find('RootStatements')
+        if rs is not None and FC_NAMES:
+            # una funzione assegna il valore di ritorno al proprio nome: il sorgente e' suo
+            for st in rs.iter('Statement'):
+                if st.get('SI') == 'STAss':
+                    ex = [c for c in st if c.tag == 'Expression']
+                    if ex:
+                        o_ = _scl_operand(ex[0])
+                        t_ = _norm_name(o_['text']) if o_ else None
+                        if t_ in FC_NAMES and t_ != owner:
+                            owner = t_
+                            break
+        if rs is not None:
+            collect_scl_assigns(rs, owner)
+            try:
+                scl_compile(rs, owner, pos)
+            except Exception:
+                pass
+            # funzioni/istruzioni usate nelle espressioni (es. GetSymbolName, GetInstanceName)
+            for fn in {(f.find('Sub').get('ODN') or '') for f in rs.iter('FctCa') if f.find('Sub') is not None}:
+                calls.append(dict(owner=owner, lang='SCL', callee=fn, inst_kind=None, inst=None, args={}, pos=pos))
+        parent_ = {c: pp for pp in rs.iter() for c in pp} if rs is not None else {}
+        for ca in rs.iter('InstCa') if rs is not None else []:
+            sub = ca.find('Sub')
+            if sub is None:
+                # istanza di un array con indice variabile in un ciclo FOR: #Carro[#I](NrCarro := #I)
+                for c_ in _scl_indexed_calls(ca, syms, g, parent_):
+                    c_.update(owner=owner, pos=pos)
+                    calls.append(c_)
+                continue
+            isym = syms.get(sub.get('SyId'))
+            ient = g.get(int(isym.get('RefId'))) if isym is not None and isym.get('RefId') else None
+            callee = None
+            if isym is not None and isym.get('TypeSymID'):
+                ts = syms.get(isym.get('TypeSymID'))
+                if ts is not None and ts.get('RefId'):
+                    ce = g.get(int(ts.get('RefId')))
+                    callee = ce['name'] if ce else None
+            args = {}
+            for p in ca.iter('Param'):
+                sp = p.find('SymPa')
+                if sp is None:
+                    continue
+                pin = sp.get('FormalName') or sp.get('ODN')
+                ex = p.find('Expression')
+                if ex is None:
+                    continue
+                txt = _scl_expr(ex)
+                if ex.find('.//Const') is not None and ex.find('.//SymVa') is None:
+                    kind = 'const'
+                elif txt.startswith('#'):
+                    kind, txt = 'local', txt[1:]
+                else:
+                    kind = 'global'
+                args[pin] = dict(kind=kind, text=txt.replace('"', ''), value=txt if kind == 'const' else None)
+            odn = (sub.get('ODN') or '').lstrip('#')
+            calls.append(dict(owner=owner, lang='SCL', callee=callee,
+                              inst_kind=ient['kind'] if ient else None,
+                              inst=(ient['name'] if ient and ient['kind'] != 'MultInstAccess' else odn),
+                              args=args, pos=pos))
+    return calls
+
+
+def _scl_indexed_calls(ca, syms, g, parent_):
+    """Chiamate di elementi di un array di multi-istanze dentro un ciclo FOR (SLB2500 Oggetti_Impianto:
+    FOR #I := 1 TO "NumCarri" DO #Carro[#I](NrCarro := #I)): una chiamata per ogni elemento lo..hi,
+    con i parametri uguali alla variabile del ciclo sostituiti dall'indice."""
+    ex = next((c for c in ca if c.tag == 'Expression' and c.get('SI') == 'ExprInd'), None)
+    if ex is None:
+        return []
+    arr = next((sv for sv in ex.iter('SymVa') if sv.get('SI') == 'VarArray'), None)
+    sub = ex.find('Sub')
+    idx_ex = [c for c in ex if c.tag == 'Expression'][1:2]
+    if arr is None or sub is None or not idx_ex:
+        return []
+    iv = [sv.get('ODN') for sv in idx_ex[0].iter('SymVa')]
+    if len(iv) != 1 or idx_ex[0].find('.//Const') is not None:
+        return []
+    var = iv[0]
+    # ciclo FOR che definisce la variabile
+    a = parent_.get(ca)
+    lo = hi = None
+    while a is not None:
+        if a.tag == 'Statement' and a.get('SI') == 'STFOR':
+            fold = a.find('Fold')
+            exs = [c for c in fold if c.tag == 'Expression'] if fold is not None else []
+            if len(exs) >= 3 and [sv.get('ODN') for sv in exs[0].iter('SymVa')] == [var]:
+                def val_(e_):
+                    c_ = e_.find('.//Const')
+                    if c_ is not None and e_.find('.//SymVa') is None:
+                        return scl_const(c_.get('TE'))
+                    svs = list(e_.iter('SymVa'))
+                    if len(svs) == 1:
+                        sy = syms.get(svs[0].get('SyId'))
+                        ent = g.get(int(sy.get('RefId'))) if sy is not None and sy.get('RefId') else None
+                        if ent is not None and ent.get('value') is not None:
+                            return scl_const(str(ent['value']))
+                    return None
+                lo, hi = val_(exs[1]), val_(exs[2])
+            break
+        a = parent_.get(a)
+    if not isinstance(lo, int) or not isinstance(hi, int) or not 0 <= hi - lo < 1000:
+        return []
+    isym = syms.get(sub.get('SyId'))
+    callee = None
+    if isym is not None and isym.get('TypeSymID'):
+        ts = syms.get(isym.get('TypeSymID'))
+        ce = g.get(int(ts.get('RefId'))) if ts is not None and ts.get('RefId') else None
+        callee = ce['name'] if ce else None
+    if callee in (None, 'Program_Alarm'):
+        return []
+    base = (arr.get('ODN') or '').lstrip('#')
+    out = []
+    for n in range(lo, hi + 1):
+        args = {}
+        for p in ca.iter('Param'):
+            sp = p.find('SymPa')
+            pex = p.find('Expression')
+            if sp is None or pex is None:
+                continue
+            pin = sp.get('FormalName') or sp.get('ODN')
+            txt = _scl_expr(pex)
+            if txt == var:
+                args[pin] = dict(kind='const', text=str(n), value=str(n), lit=str(n))
+            elif pex.find('.//Const') is not None and pex.find('.//SymVa') is None:
+                args[pin] = dict(kind='const', text=txt, value=txt)
+            elif txt.startswith('#'):
+                args[pin] = dict(kind='local', text=txt[1:].replace('"', ''))
+            else:
+                args[pin] = dict(kind='global', text=txt.replace('"', ''))
+        out.append(dict(lang='SCL', callee=callee, inst_kind='MultInstAccess', inst='%s[%d]' % (base, n),
+                        args=args, loop=True))
+    return out
+
+
+def build_model(E):
+    SCL_ASSIGNS.clear()
+    SCL_ASSIGNS_BY_TARGET.clear()
+    RIFSYM_LINKS[:] = []
+    LOGIC_PINS[:] = []
+    for t_ in (BLOCK_STMTS, BLOCK_IDENT, ALARM_SITES, SCL_CALL_SITES, FRAME_CACHE, _SAT, GLOBAL_FRAMES, _GW, CALL_POS):
+        t_.clear()
+    groups = parse_ident_docs(E)
+    hl = block_heads(E)
+    FC_NAMES.clear()
+    FC_NAMES.update(h[1] for h in hl if h[2] and str(h[2]).startswith('FC'))
+    BLOCK_OWN.clear()
+    _BLOCK_NAME_CACHE.clear()
+    BLOCK_OWN.update(block_own_ids(E, hl))
+    heads = network_owner_map(E, hl)
+    calls = parse_flgnets(E, groups, heads) + parse_scl(E, groups, heads)
+    # copie di blocchi senza nome leggibile (blocco#id) con le stesse assegnazioni SCL di un blocco con nome
+    sig = {}
+    for (o, t), v in SCL_ASSIGNS.items():
+        sig.setdefault(o, {})[t] = len(v)
+    named = {o: frozenset(v.items()) for o, v in sig.items() if o and not str(o).startswith('blocco#')}
+    alias = {}
+    for o, v in sig.items():
+        if o and str(o).startswith('blocco#'):
+            fs = frozenset(v.items())
+            cand = [n for n, f in named.items() if f == fs]
+            if len(cand) == 1:
+                alias[o] = cand[0]
+    if alias:
+        for c in calls:
+            if c['owner'] in alias:
+                c['owner'] = alias[c['owner']]
+        for o in list(BLOCK_STMTS):
+            if o in alias:
+                recs = BLOCK_STMTS.pop(o)
+                if not BLOCK_STMTS.get(alias[o]):
+                    BLOCK_STMTS[alias[o]] = recs
+        for (o, t) in list(SCL_ASSIGNS):
+            if o in alias:
+                recs = SCL_ASSIGNS.pop((o, t))
+                SCL_ASSIGNS.setdefault((alias[o], t), [])
+                if not SCL_ASSIGNS[(alias[o], t)]:
+                    SCL_ASSIGNS[(alias[o], t)] = recs
+    build_db_layout(groups)
+    build_assigned_tails()
+    build_gsn_inputs()
+    return groups, heads, calls
+
+
+# =========================================================================== interprete del flusso dati
+# Ogni blocco diventa una lista ordinata di assegnazioni con la loro condizione di abilitazione, ricavate dalle
+# reti KOP (flusso di potenza: contatti, comparatori, EN/ENO dei box) e dal codice SCL (IF/ELSIF/ELSE).
+# I valori sono liste di alternative (condizione, valore). Le condizioni che dipendono dal processo
+# (sensori, stati) restano atomi booleani: servono a capire quali combinazioni di valori sono possibili
+# quando l'allarme scatta (es. Pos1 ON / Pos1 OFF / Pos2 ON / Pos2 OFF) e quali no.
+
+BLOCK_STMTS = {}       # blocco -> [dict(key, target, expr, guard)]
+BLOCK_IDENT = {}       # blocco -> {percorso locale: aol}  (offset di bit, per le sovrapposizioni AT)
+ALARM_SITES = {}       # (pos documento, nome istanza Program_Alarm) -> dict(key, sig)
+INF = (1 << 62, 0)
+GLOBAL_KINDS = ('global', 'SimpleAccess', 'GlobalAccess')
+
+
+BUDGET = [0]
+MAX_ASSIGN = 40          # oltre: variabile considerata di runtime (troppi punti di scrittura)
+
+
+class _Budget(Exception):
+    pass
+
+
+class Rt(object):
+    """valore non determinabile staticamente (runtime); init=True: variabile mai assegnata (valore iniziale)"""
+    __slots__ = ('label', 'init')
+
+    def __init__(self, label, init=False):
+        self.label = label
+        self.init = init
+
+    def __repr__(self):
+        return '<rt %s>' % self.label
+
+    def __eq__(self, o):
+        return isinstance(o, Rt) and o.label == self.label and o.init == self.init
+
+    def __hash__(self):
+        return hash((self.label, self.init))
+
+
+class Unset(int):
+    """valore iniziale di un ingresso non collegato di tipo ignoto: 0 nei confronti, '' nei testi"""
+    def __str__(self):
+        return ''
+
+    __repr__ = int.__repr__
+
+
+class WeakStr(str):
+    """stringa vuota di ripiego (valore iniziale): conta solo se non c'e' alternativa calcolata"""
+    pass
+
+
+class Ref(object):
+    """riferimento (REF_TO / ?=) a una variabile vista da un frame"""
+    __slots__ = ('frame', 'op')
+
+    def __init__(self, frame, op):
+        self.frame, self.op = frame, op
+
+    def __eq__(self, o):
+        return isinstance(o, Ref) and o.frame is self.frame and o.op.get('text') == self.op.get('text')
+
+    def __hash__(self):
+        return hash((id(self.frame), self.op.get('text')))
+
+
+# ---- formule booleane: True/False, ('a', nome), ('&', x, y), ('|', x, y), ('!', x)
+_FSIZE = {}       # id(formula) -> (formula, dimensione dell'albero)
+FMAX = 200000
+_FCNT = [0]
+
+
+def F_size(f):
+    if f is True or f is False:
+        return 0
+    if f[0] == 'a':
+        return 1
+    e = _FSIZE.get(id(f))
+    if e is not None and e[0] is f:
+        return e[1]
+    n = 1 + sum(F_size(x) for x in f[1:])
+    _FSIZE[id(f)] = (f, n)
+    return n
+
+
+def _mk(op, a, b):
+    n = F_size(a) + F_size(b) + 1
+    if n > FMAX:
+        # formula troppo grande: si sostituisce con una condizione indipendente (si perde solo precisione)
+        _FCNT[0] += 1
+        return ('a', 'complessa#%d' % _FCNT[0])
+    r = (op, a, b)
+    if len(_FSIZE) > 500000:
+        _FSIZE.clear()
+    _FSIZE[id(r)] = (r, n)
+    return r
+
+
+def F_and(a, b):
+    if a is False or b is False:
+        return False
+    if a is True:
+        return b
+    if b is True:
+        return a
+    if a is b or (a[0] == 'a' and b[0] == 'a' and a[1] == b[1]):
+        return a
+    if (a[0] == '!' and (a[1] is b or (b[0] == 'a' and a[1][0] == 'a' and a[1][1] == b[1]))) or \
+            (b[0] == '!' and (b[1] is a or (a[0] == 'a' and b[1][0] == 'a' and b[1][1] == a[1]))):
+        return False
+    return _mk('&', a, b)
+
+
+def F_or(a, b):
+    if a is True or b is True:
+        return True
+    if a is False:
+        return b
+    if b is False:
+        return a
+    if a is b or (a[0] == 'a' and b[0] == 'a' and a[1] == b[1]):
+        return a
+    if (a[0] == '!' and (a[1] is b or (b[0] == 'a' and a[1][0] == 'a' and a[1][1] == b[1]))) or \
+            (b[0] == '!' and (b[1] is a or (a[0] == 'a' and b[1][0] == 'a' and b[1][1] == a[1]))):
+        return True
+    return _mk('|', a, b)
+
+
+def F_not(a):
+    if a is True:
+        return False
+    if a is False:
+        return True
+    if a[0] == '!':
+        return a[1]
+    r = ('!', a)
+    _FSIZE[id(r)] = (r, F_size(a) + 1)
+    return r
+
+
+def F_atoms(f, acc, seen=None):
+    if seen is None:
+        seen = set()
+    if f is True or f is False or id(f) in seen:
+        return acc
+    seen.add(id(f))
+    if f[0] == 'a':
+        acc.add(f[1])
+        return acc
+    for x in f[1:]:
+        F_atoms(x, acc, seen)
+    return acc
+
+
+def F_ev(f, asg):
+    if f is True or f is False:
+        return f
+    t = f[0]
+    if t == 'a':
+        return asg[f[1]]
+    if t == '!':
+        return not F_ev(f[1], asg)
+    if t == '&':
+        return F_ev(f[1], asg) and F_ev(f[2], asg)
+    return F_ev(f[1], asg) or F_ev(f[2], asg)
+
+
+_SAT = {}
+
+
+SAT_WORK = [0]         # (non piu' usato: la verifica e' lineare)
+_PAT = {}
+
+
+def _patterns(n):
+    """vettori di bit per la tabella di verita' completa di n variabili"""
+    if n in _PAT:
+        return _PAT[n]
+    N = 1 << n
+    pats = []
+    for i in range(n):
+        blk = 1 << i
+        unit = ((1 << blk) - 1) << blk          # blk zeri poi blk uni
+        rep = unit
+        width = 2 * blk
+        while width < N:
+            rep |= rep << width
+            width *= 2
+        pats.append(rep & ((1 << N) - 1))
+    _PAT[n] = pats
+    return pats
+
+
+def _bitev(f, vec, full, memo):
+    if f is True:
+        return full
+    if f is False:
+        return 0
+    k = id(f)
+    r = memo.get(k)
+    if r is not None:
+        return r
+    t = f[0]
+    if t == 'a':
+        r = vec[f[1]]
+    elif t == '!':
+        r = ~_bitev(f[1], vec, full, memo) & full
+    elif t == '&':
+        r = _bitev(f[1], vec, full, memo)
+        if r:
+            r &= _bitev(f[2], vec, full, memo)
+    else:
+        r = _bitev(f[1], vec, full, memo)
+        if r != full:
+            r |= _bitev(f[2], vec, full, memo)
+    memo[k] = r
+    return r
+
+
+def _sat_bits(f, budget, depth=0):
+    """esatta: tabella di verita' sui bit fino a 16 variabili; oltre, cofattori di Shannon (max 10 livelli)"""
+    if f is True:
+        return True
+    if f is False:
+        return False
+    at = sorted(F_atoms(f, set()))
+    n = len(at)
+    if n <= 16:
+        full = (1 << (1 << n)) - 1
+        return _bitev(f, dict(zip(at, _patterns(n))), full, {}) != 0
+    if depth >= 10:
+        # campionamento casuale: se trova una soluzione e' certa, altrimenti non si sa
+        import random
+        rnd = random.Random(12345)
+        N = 4096
+        full = (1 << N) - 1
+        return True if _bitev(f, {a: rnd.getrandbits(N) for a in at}, full, {}) else None
+    # variabile piu' frequente: i cofattori si semplificano di piu'
+    a = _first_atom(f)
+    unknown = False
+    for val in (True, False):
+        try:
+            g_ = F_subst(f, a, val, {}, budget)
+        except _SatBudget:
+            return None
+        r = _sat_bits(g_, budget, depth + 1)
+        if r:
+            return True
+        if r is None:
+            unknown = True
+    return None if unknown else False
+
+
+def F_sat_quick(f):
+    """verifica economica: esatta se ci sono al massimo 16 variabili, altrimenti 'possibile'"""
+    if f is True:
+        return True
+    if f is False:
+        return False
+    e = _SAT.get(id(f))
+    if e is not None and e[0] is f:
+        return e[1]
+    at = F_atoms(f, set())
+    if len(at) > 16:
+        return True
+    at = sorted(at)
+    n = len(at)
+    r = _bitev(f, dict(zip(at, _patterns(n))), (1 << (1 << n)) - 1, {}) != 0
+    _SAT[id(f)] = (f, r)
+    return r
+
+
+def F_sat(f, limit=60000):
+    """soddisfacibilita': tabella di verita' completa in parallelo sui bit (esatta fino a 16 variabili),
+    oltre campionamento casuale e, se non basta, espansione di Shannon con budget"""
+    if f is True:
+        return True
+    if f is False:
+        return False
+    e = _SAT.get(id(f))
+    if e is not None and e[0] is f:
+        return e[1]
+    r = _sat_bits(f, [limit * 20])
+    if r is None:
+        r = True
+    if len(_SAT) > 200000:
+        _SAT.clear()
+    _SAT[id(f)] = (f, r)
+    return r
+
+
+class _SatBudget(Exception):
+    pass
+
+
+def F_subst(f, atom, val, memo, budget=None):
+    if f is True or f is False:
+        return f
+    k = id(f)
+    if k in memo:
+        return memo[k][1]
+    if budget is not None:
+        budget[0] -= 1
+        if budget[0] < 0:
+            raise _SatBudget()
+    t = f[0]
+    if t == 'a':
+        r = val if f[1] == atom else f
+    elif t == '!':
+        r = F_not(F_subst(f[1], atom, val, memo, budget))
+    elif t == '&':
+        a = F_subst(f[1], atom, val, memo, budget)
+        r = False if a is False else F_and(a, F_subst(f[2], atom, val, memo, budget))
+    else:
+        a = F_subst(f[1], atom, val, memo, budget)
+        r = True if a is True else F_or(a, F_subst(f[2], atom, val, memo, budget))
+    memo[k] = (f, r)
+    return r
+
+
+def _first_atom(f):
+    while True:
+        if f is True or f is False:
+            return None
+        if f[0] == 'a':
+            return f[1]
+        f = f[1]
+
+
+def _sat_split(f, budget):
+    """soddisfacibilita' per espansione di Shannon con semplificazione; None se il budget si esaurisce"""
+    if f is True:
+        return True
+    if f is False:
+        return False
+    budget[0] -= 1
+    if budget[0] < 0:
+        return None
+    a = _first_atom(f)
+    unknown = False
+    for val in (True, False):
+        try:
+            g_ = F_subst(f, a, val, {}, budget)
+        except _SatBudget:
+            return None
+        r = _sat_split(g_, budget)
+        if r:
+            return True
+        if r is None:
+            unknown = True
+    return None if unknown else False
+
+
+# ---- alternative di valore
+MAXALT = 24
+
+
+def _vkey(v):
+    if isinstance(v, float):
+        return ('float', round(v, 9))
+    return (type(v).__name__, v)
+
+
+def A_norm(alts):
+    out, order = {}, []
+    for c, v in alts:
+        if c is False or not F_sat_quick(c):
+            continue
+        k = _vkey(v)
+        if k in out:
+            out[k] = (F_or(out[k][0], c), v)
+        else:
+            out[k] = (c, v)
+            order.append(k)
+    res = [out[k] for k in order]
+    if len(res) > MAXALT:
+        return [(True, Rt('troppe alternative'))]
+    return res
+
+
+def A_formula(alts, label='?'):
+    """valore booleano -> formula"""
+    f = False
+    for c, v in alts:
+        if isinstance(v, Rt):
+            lit = ('a', v.label)
+        elif isinstance(v, str):
+            lit = ('a', 'str:' + v)
+        else:
+            lit = bool(v)
+        f = F_or(f, F_and(c, lit))
+    return f
+
+
+def A_from_formula(f):
+    if f is True or f is False:
+        return [(True, f)]
+    return [(f, True), (F_not(f), False)]
+
+
+def _num(v):
+    if isinstance(v, bool):
+        return int(v)
+    if isinstance(v, (int, float)):
+        return v
+    s_ = str(v).strip()
+    try:
+        return int(s_)
+    except ValueError:
+        return float(s_)
+
+
+def _str(v):
+    if isinstance(v, str):
+        return v
+    if isinstance(v, bool):
+        return 'TRUE' if v else 'FALSE'
+    return str(v)
+
+
+def _int_div(a, b):
+    if isinstance(a, int) and isinstance(b, int):
+        q = abs(a) // abs(b)
+        return q if (a >= 0) == (b >= 0) else -q
+    return a / b
+
+
+def _mid(s_, l_, p_):
+    s_, l_, p_ = _str(s_), int(_num(l_)), int(_num(p_))
+    if p_ < 1 or l_ <= 0:
+        return ''
+    return s_[p_ - 1:p_ - 1 + l_]
+
+
+def _right(s_, l_):
+    l_ = int(_num(l_))
+    return _str(s_)[-l_:] if l_ > 0 else ''
+
+
+def _conv(name, v):
+    m = re.search(r'_TO_(\w+)$', name)
+    dst = m.group(1) if m else ''
+    if dst in ('STRING', 'WSTRING', 'CHAR', 'WCHAR'):
+        return _str(v)
+    if dst in ('REAL', 'LREAL'):
+        return float(_num(v))
+    if dst and dst != 'BOOL':
+        n = _num(v)
+        return int(n) if not isinstance(n, float) else int(n)
+    if dst == 'BOOL':
+        return bool(_num(v))
+    return v
+
+
+STR_FUNCS = {
+    'LEN': lambda p: len(_str(p['IN'])),
+    'FIND': lambda p: _str(p['IN1']).find(_str(p['IN2'])) + 1,
+    'MID': lambda p: _mid(p['IN'], p['L'], p['P']),
+    'LEFT': lambda p: _str(p['IN'])[:max(0, int(_num(p['L'])))],
+    'RIGHT': lambda p: _right(p['IN'], p['L']),
+    'DELETE': lambda p: _str(p['IN'])[:int(_num(p['P'])) - 1] + _str(p['IN'])[int(_num(p['P'])) - 1 + int(_num(p['L'])):],
+    'INSERT': lambda p: _str(p['IN1'])[:int(_num(p['P']))] + _str(p['IN2']) + _str(p['IN1'])[int(_num(p['P'])):],
+    'REPLACE': lambda p: (_str(p['IN1'])[:int(_num(p['P'])) - 1] + _str(p['IN2'])
+                          + _str(p['IN1'])[int(_num(p['P'])) - 1 + int(_num(p['L'])):]),
+    'STRG_VAL': lambda p: _num(p['IN']),
+    'VAL_STRG': lambda p: _str(p['IN']),
+    'S_CONV': lambda p: p['IN'],
+    'CONVERT': lambda p: p['IN'],
+    'MOVE': lambda p: p['IN'],
+    'NEG': lambda p: -_num(p['IN']),
+    'ABS': lambda p: abs(_num(p['IN'])),
+    'TRUNC': lambda p: int(_num(p['IN'])),
+    'ROUND': lambda p: int(round(_num(p['IN']))),
+    'MOD': lambda p: _num(p['IN1']) % _num(p['IN2']),
+    'SUB': lambda p: _num(p['IN1']) - _num(p['IN2']),
+    'DIV': lambda p: _int_div(_num(p['IN1']), _num(p['IN2'])),
+    'SEL': lambda p: p['IN1'] if _num(p['G']) else p['IN0'],
+    'LIMIT': lambda p: min(max(_num(p['IN']), _num(p['MN'])), _num(p['MX'])),
+}
+NARY = {'ADD': lambda a, b: _num(a) + _num(b), 'MUL': lambda a, b: _num(a) * _num(b),
+        'CONCAT': lambda a, b: _str(a) + _str(b),
+        'CONCAT_STRING': lambda a, b: _str(a) + _str(b), 'CONCAT_WSTRING': lambda a, b: _str(a) + _str(b),
+        'MIN': lambda a, b: min(_num(a), _num(b)), 'MAX': lambda a, b: max(_num(a), _num(b))}
+CMP = {'EQ': lambda a, b: a == b, 'NE': lambda a, b: a != b, 'GT': lambda a, b: a > b,
+       'LT': lambda a, b: a < b, 'GE': lambda a, b: a >= b, 'LE': lambda a, b: a <= b}
+BUILTIN = set(STR_FUNCS) | set(NARY) | {'GETSYMBOLNAME'}
+
+
+def _cmp_vals(op, a, b):
+    if isinstance(a, str) and isinstance(b, str):
+        return CMP[op](a, b)
+    if isinstance(a, str) or isinstance(b, str):
+        try:
+            return CMP[op](_num(a), _num(b))
+        except ValueError:
+            return CMP[op](_str(a), _str(b))
+    return CMP[op](_num(a), _num(b))
+
+
+def parse_literal(t):
+    """costante come scritta in KOP/SCL: 'OFF', WSTRING#' (', 16#305, TRUE, 2001, T#5s"""
+    t = (t if t is not None else '').strip()
+    m = re.fullmatch(r"(?:W?STRING#|W?CHAR#)?'(.*)'", t, re.S)
+    if m:
+        return m.group(1).replace("''", "'").replace('$$', '$')
+    if t.upper() in ('TRUE', 'BOOL#TRUE'):
+        return True
+    if t.upper() in ('FALSE', 'BOOL#FALSE'):
+        return False
+    v = scl_const(t)
+    return v if v is not None else Rt('const ' + t)
+
+
+def _norm_name(t):
+    return (t or '').replace('"', '').replace('#', '').strip()
+
+
+def _op_local(name):
+    return dict(kind='local', text=name)
+
+
+# ---- compilazione KOP
+_BOOL_GATES = {'Contact', 'NContact', 'PContact', 'O', 'Not', 'Eq', 'Ne', 'Gt', 'Lt', 'Ge', 'Le',
+               'InRange', 'OutRange', 'Coil', 'SCoil', 'RCoil', 'Sr', 'Rs', 'PBox', 'NBox', 'PCoil', 'NCoil'}
+_CMP_GATE = {'Eq': 'EQ', 'Ne': 'NE', 'Gt': 'GT', 'Lt': 'LT', 'Ge': 'GE', 'Le': 'LE'}
+_ARITH_GATE = {'Add': 'ADD', 'Sub': 'SUB', 'Mul': 'MUL', 'Div': 'DIV', 'Mod': 'MOD', 'Neg': 'NEG', 'Abs': 'ABS',
+               'Move': 'MOVE', 'S_Move': 'MOVE', 'Convert': 'CONVERT', 'Min': 'MIN', 'Max': 'MAX'}
+
+
+def kop_compile(owner, pos, parts, wires, g):
+    """istruzioni di una rete KOP/FUP (FlgNet) -> BLOCK_STMTS[owner]"""
+    if owner is None or parts is None:
+        return
+    info = {}
+    for i, p in enumerate(parts):
+        if p.get('UId') is None:
+            continue
+        uid = int(p.get('UId'))
+        tag = p.tag
+        name, gate = None, p.get('Gate')
+        if tag in ('CRef', 'LRef', 'Call'):
+            cb = p.find('CodeBlock')
+            rid = cb.get('RefId') if cb is not None else p.get('RefId')
+            ent = g.get(int(rid)) if rid else None
+            name = ent['name'] if ent else None
+            gate = 'Call'
+        neg = {n.get('PinName') or n.get('Name') for n in p if n.tag == 'Negated'}
+        inst = p.find('Instance')
+        ient = g.get(int(inst.get('RefId'))) if inst is not None and inst.get('RefId') else None
+        iname = None
+        if ient:
+            iname = (ient['name'] if ient['kind'] != 'MultInstAccess'
+                     else (ient['name'] if '[' in (ient['name'] or '') else (ient.get('path') or [ient['name']])[0]))
+            if not iname and ient.get('path'):
+                iname = '.'.join(ient['path'])       # istanza di istruzione in statica (TON_CtrlFeBk)
+        info[uid] = dict(tag=tag, gate=gate, name=name, el=p, order=i, neg=neg, inst=iname)
+        for ch in p:
+            if ch.get('UId') is not None and ch.tag in ('Instance',):
+                pass
+    inputs, outs = {}, []
+    for w in (wires if wires is not None else []):
+        ch = [c for c in w]
+        if not ch:
+            continue
+        src = ch[0]
+        if src.tag == 'Powerrail':
+            s_ = ('pwr',)
+        elif src.tag in ('OCon', 'IdentCon') and src.get('UId'):
+            s_ = ('oref', int(src.get('UId')))
+        elif src.tag in ('PCon', 'NameCon') and src.get('UId'):
+            s_ = ('pin', int(src.get('UId')), src.get('PinName') or src.get('Name'))
+        else:
+            continue
+        for k in ch[1:]:
+            if k.tag in ('PCon', 'NameCon') and k.get('UId'):
+                inputs[(int(k.get('UId')), k.get('PinName') or k.get('Name'))] = s_
+            elif k.tag in ('OCon', 'IdentCon') and k.get('UId') and s_[0] == 'pin':
+                outs.append((s_, int(k.get('UId'))))
+
+    def od(uid):
+        it = info.get(uid)
+        if it is None or it['tag'] != 'ORef':
+            return dict(kind='none', text='(non collegato)')
+        rid = it['el'].get('RefId')
+        e = g.get(int(rid)) if rid else None
+        o = operand_text(e)
+        if o['kind'] == 'const' and o.get('value') is not None:
+            o = dict(o, lit=o['value'])
+        if o['kind'] == 'local' and e is not None and e.get('aol'):
+            BLOCK_IDENT.setdefault(owner, {})[o['text']] = (e.get('aol'), e.get('sect'))
+        return o
+
+    memo = {}
+
+    def power(uid, pin):
+        r_ = _power(uid, pin)
+        it_ = info.get(uid)
+        if it_ is not None and pin in it_['neg'] and it_['gate'] != 'Contact':
+            return ('not', r_)
+        return r_
+
+    def _power(uid, pin):
+        s_ = inputs.get((uid, pin))
+        if s_ is None:
+            return ('c', True)
+        if s_[0] == 'pwr':
+            return ('c', True)
+        if s_[0] == 'oref':
+            return ('lit', ('op', od(s_[1])))
+        return ('lit', out(s_[1], s_[2]))
+
+    def val(uid, pin):
+        s_ = inputs.get((uid, pin))
+        if s_ is None:
+            return ('none',)
+        if s_[0] == 'pwr':
+            return ('c', True)
+        if s_[0] == 'oref':
+            return ('op', od(s_[1]))
+        return out(s_[1], s_[2])
+
+    def pins_of(uid):
+        return sorted({p for (u, p) in inputs if u == uid and p not in ('en', 'pre')})
+
+    def out(uid, pin):
+        k = (uid, pin)
+        if k in memo:
+            return memo[k]
+        memo[k] = ('atom', 'ciclo%d_%d' % (pos, uid))
+        it = info.get(uid)
+        r = ('atom', 'kop%d_%d_%s' % (pos, uid, pin))
+        if it is None:
+            memo[k] = r
+            return r
+        gt = it['gate']
+        if pin == 'eno' and gt == 'AssignmentAttempt':
+            # ?= riesce solo se IN e' un riferimento vero; con NULL (costante indirizzo "Address_0") fallisce
+            # e il blocco usa la propria struttura (PosEV: MOVE REF(#HMI) -> LHMI)
+            iv = val(uid, 'IN')
+            o_ = iv[1] if iv[0] == 'op' else None
+            if o_ is not None and (o_.get('kind') == 'Address' or str(o_.get('text')).upper() in ('NULL', '"ADDRESS_0')):
+                r = ('c', False)
+            elif o_ is not None and (o_.get('kind') in GLOBAL_KINDS or o_.get('kind') == 'local'):
+                r = power(uid, 'en')
+            else:
+                r = ('and', power(uid, 'en'), ('atom', 'aa%d_%d' % (pos, uid)))
+        elif pin == 'eno':
+            r = power(uid, 'en')
+        elif gt in ('Contact',):
+            lit = ('lit', val(uid, 'operand'))
+            if 'operand' in it['neg']:
+                lit = ('not', lit)
+            r = ('and', power(uid, 'in'), lit)
+        elif gt in ('PContact', 'NContact', 'PBox', 'NBox'):
+            r = ('and', power(uid, 'in'), ('atom', 'fronte%d_%d' % (pos, uid)))
+        elif gt == 'O':
+            ins = [p for p in pins_of(uid) if p.startswith('in')]
+            r = ('c', False)
+            for p in ins:
+                r = ('or', r, power(uid, p))
+        elif gt == 'Not':
+            r = ('not', power(uid, 'in'))
+        elif gt in _CMP_GATE:
+            r = ('and', power(uid, 'pre'), ('cmp', _CMP_GATE[gt], val(uid, 'in1'), val(uid, 'in2')))
+        elif gt in ('Coil', 'SCoil', 'RCoil', 'PCoil', 'NCoil'):
+            r = power(uid, 'in')
+        elif gt in ('Sr', 'Rs'):
+            r = ('lit', val(uid, 'operand'))
+        elif gt == 'AssignmentAttempt' and pin in ('OUT', 'out'):
+            r = ('ref', val(uid, 'IN'))
+        elif gt in _ARITH_GATE:
+            fn = _ARITH_GATE[gt]
+            if fn in NARY:
+                r = ('fn', fn, tuple(('in%d' % i, val(uid, p)) for i, p in enumerate(
+                    sorted([p for p in pins_of(uid) if re.fullmatch(r'in\d+', p)], key=lambda x: int(x[2:])), 1)))
+            elif fn in ('MOVE', 'CONVERT', 'NEG', 'ABS'):
+                r = ('fn', fn, (('IN', val(uid, 'in')),))
+            else:
+                r = ('fn', fn, (('IN1', val(uid, 'in1')), ('IN2', val(uid, 'in2'))))
+        elif gt == 'Call' and it['name']:
+            nm = it['name']
+            up = nm.upper()
+            pins = tuple((p, val(uid, p)) for p in pins_of(uid))
+            if up in ('GETINSTANCENAME', 'GETINSTANCEPATH'):
+                r = ('instname', up)
+            elif up == 'GETSYMBOLNAME':
+                vs = inputs.get((uid, 'variable'))
+                r = ('sym', od(vs[1]) if vs and vs[0] == 'oref' else dict(kind='none', text=''), val(uid, 'size'))
+            elif up in BUILTIN or re.fullmatch(r'[A-Z]+_TO_[A-Z]+', up):
+                r = ('fn', up, tuple((p.upper(), a) for p, a in pins))
+            elif up == 'TON' and pin == 'Q' and not os.environ.get('ZNOTON'):
+                # ritardo all'eccitazione: Q puo' essere TRUE solo se IN e' TRUE (CtrlK: TON_CtrlFeBk con SsPresK)
+                r = ('and', power(uid, 'IN'), ('atom', 'kop%d_%d_%s' % (pos, uid, pin)))
+            elif up in ('TON', 'TOF', 'TP', 'CTU', 'CTD', 'CTUD', 'R_TRIG', 'F_TRIG'):
+                r = ('atom', 'kop%d_%d_%s' % (pos, uid, pin))
+            else:
+                r = ('callout', nm, it['inst'], pins, pin)
+        memo[k] = r
+        return r
+
+    stmts = BLOCK_STMTS.setdefault(owner, [])
+    by_src = {}
+    for s_, ou in outs:
+        by_src.setdefault(s_[1], []).append((s_[2], ou))
+    for uid, it in sorted(info.items(), key=lambda x: x[1]['order']):
+        gt = it['gate']
+        key = (pos, it['order'])
+        if it['tag'] == 'ORef':
+            continue
+        if gt in ('Coil', 'SCoil', 'RCoil'):
+            s_ = inputs.get((uid, 'operand'))
+            if s_ and s_[0] == 'oref':
+                tgt = od(s_[1])
+                pw = power(uid, 'in')
+                if gt == 'Coil':
+                    stmts.append(dict(key=key, target=tgt, expr=pw, guard=('c', True)))
+                else:
+                    stmts.append(dict(key=key, target=tgt, expr=('c', gt == 'SCoil'), guard=pw))
+            continue
+        if gt in ('Inc', 'Dec'):
+            s_ = inputs.get((uid, 'operand'))
+            if s_ and s_[0] == 'oref':
+                tgt = od(s_[1])
+                stmts.append(dict(key=key, target=tgt, guard=power(uid, 'en'),
+                                  expr=('fn', 'ADD' if gt == 'Inc' else 'SUB',
+                                        (('IN1', ('op', tgt)), ('IN2', ('c', 1))) if gt == 'Dec' else
+                                        (('in1', ('op', tgt)), ('in2', ('c', 1))))))
+            continue
+        if gt == 'Call' and it['name'] == 'Program_Alarm':
+            ALARM_SITES[(pos, it['inst'])] = dict(key=key, sig=val(uid, 'SIG'), owner=owner)
+        if gt == 'Call' and (it['name'] or '').upper() == 'TON' and it['inst'] and not os.environ.get('ZNOTON'):
+            # uscita del temporizzatore letta altrove come variabile (TON_CtrlFeBk.Q): Q solo se IN
+            stmts.append(dict(key=key, target=_op_local(it['inst'] + '.Q'), guard=('c', True),
+                              expr=('and', power(uid, 'IN'), ('atom', 'ton%d_%d' % (pos, uid)))))
+        for pin, ou in by_src.get(uid, []):
+            if pin == 'eno':
+                continue
+            tgt = od(ou)
+            if tgt['kind'] != 'local' and tgt['kind'] not in GLOBAL_KINDS:
+                continue
+            guard = power(uid, 'en') if gt not in _BOOL_GATES else ('c', True)
+            stmts.append(dict(key=key, target=tgt, expr=out(uid, pin), guard=guard))
+
+
+# ---- compilazione SCL
+_SCL_BIN = {'OpPl': 'ADD', 'OpMi': 'SUB', 'OpMu': 'MUL', 'OpDi': 'DIV', 'OpMOD': 'MOD',
+            'OpG': 'GT', 'OpL': 'LT', 'OpGE': 'GE', 'OpLE': 'LE', 'OpE': 'EQ', 'OpU': 'NE',
+            'OpAND': 'and', 'OpOR': 'or', 'OpXOR': 'xor'}
+_SCL_PAR1 = {'LEN': 'IN', 'S_CONV': 'IN', 'CONVERT': 'IN', 'STRG_VAL': 'IN', 'VAL_STRG': 'IN',
+             'TRUNC': 'IN', 'ROUND': 'IN', 'ABS': 'IN', 'NEG': 'IN'}
+
+
+def _scl_operand(e):
+    """operando semplice (variabile o percorso senza indici) -> dict(kind, text); altrimenti None"""
+    names, dots = [], 0
+    for n in e.iter():
+        if n.tag in ('BoxO', 'FctCa', 'OpDeref', 'OpRef', 'Const'):
+            return None
+        if n.tag == 'SymVa':
+            names.append(n.get('ODN') or '')
+    if not names:
+        return None
+    first = names[0]
+    txt = '.'.join(_norm_name(x) for x in names)
+    if first.startswith('#'):
+        return dict(kind='local', text=txt)
+    return dict(kind='global', text=txt)
+
+
+def scl_ast(e):
+    if e is None:
+        return ('none',)
+    si = e.get('SI') or ''
+    if si == 'ExprRef' or any(c.tag == 'OpRef' for c in e):
+        return ('refpath', e)
+    kids = [c for c in e if c.tag not in ('BL', 'NL', 'BracO', 'BracC')]
+    if si == 'ExprPrimC':
+        c = e.find('Const')
+        if c is not None:
+            return ('c', parse_literal(c.get('TE')))
+        return ('legacy', e)
+    if si == 'ExprPrimE':
+        sub = [c for c in kids if c.tag == 'Expression']
+        return scl_ast(sub[0]) if len(sub) == 1 else ('legacy', e)
+    if si in ('ExprPrimD', 'ExprDot'):
+        f = e.find('FctCa') if si == 'ExprPrimD' else None
+        if f is not None and [c for c in kids if c.tag == 'FctCa']:
+            return scl_fct(f)
+        o = _scl_operand(e)
+        if o is not None:
+            return ('op', o)
+        sub = [c for c in kids if c.tag == 'Expression']
+        if si == 'ExprPrimD' and len(sub) == 1:
+            return scl_ast(sub[0])
+        return ('legacy', e)
+    if si == 'ExprUnaryN':
+        sub = [c for c in kids if c.tag == 'Expression']
+        return ('not', scl_ast(sub[0])) if sub else ('legacy', e)
+    if si == 'ExprUnaryM':
+        sub = [c for c in kids if c.tag == 'Expression']
+        return ('fn', 'NEG', (('IN', scl_ast(sub[0])),)) if sub else ('legacy', e)
+    ops = [c for c in kids if c.tag in _SCL_BIN]
+    subs = [c for c in kids if c.tag == 'Expression']
+    if ops and len(subs) == len(ops) + 1:
+        acc = scl_ast(subs[0])
+        for o_, x in zip(ops, subs[1:]):
+            op = _SCL_BIN[o_.tag]
+            b = scl_ast(x)
+            if op in ('and', 'or'):
+                acc = (op, acc, b)
+            elif op == 'xor':
+                acc = ('or', ('and', acc, ('not', b)), ('and', ('not', acc), b))
+            elif op in CMP:
+                acc = ('cmp', op, acc, b)
+            elif op in NARY:
+                acc = ('fn', op, (('in1', acc), ('in2', b)))
+            else:
+                acc = ('fn', op, (('IN1', acc), ('IN2', b)))
+        return acc
+    return ('legacy', e)
+
+
+def scl_fct(f):
+    sub = f.find('Sub')
+    nm = _norm_name(sub.get('ODN') if sub is not None else '')
+    up = nm.upper()
+    params = []
+    fold = f.find('Fold')
+    for i, p in enumerate(fold.findall('Param') if fold is not None else []):
+        sp = p.find('SymPa')
+        ex = p.find('Expression')
+        pn = (sp.get('FormalName') or sp.get('ODN') or '') if sp is not None else ''
+        params.append((pn, ex, p.get('SI')))
+    if up == 'GETSYMBOLNAME':
+        d_ = {pn: ex for pn, ex, _ in params}
+        v = d_.get('variable')
+        o = _scl_operand(v) if v is not None else None
+        return ('sym', o or dict(kind='none', text=''), scl_ast(d_.get('size')) if d_.get('size') is not None else ('c', 0))
+    pins = []
+    for i, (pn, ex, si) in enumerate(params):
+        if si == 'ParaOut':
+            continue
+        if not pn:
+            pn = _SCL_PAR1.get(up, 'IN') if len([x for x in params if x[2] != 'ParaOut']) == 1 else 'IN%d' % (i + 1)
+        pins.append((pn.upper() if (up in BUILTIN or '_TO_' in up) else pn, scl_ast(ex)))
+    if re.fullmatch(r'[A-Z]+_TO_[A-Z]+', up):
+        return ('fn', up, tuple(pins))
+    if up in BUILTIN:
+        if up in NARY:
+            pins = [('in%d' % (i + 1), a) for i, (_, a) in enumerate(pins)]
+        return ('fn', up, tuple(pins))
+    if up in ('GETINSTANCENAME', 'GETINSTANCEPATH'):
+        return ('instname', up)
+    if sub is not None and sub.get('SI') == 'Instruction':
+        return ('rt', 'istruzione ' + up)
+    return ('callout', nm, None, tuple(pins), 'Ret_Val')
+
+
+def _child_blocks(node):
+    """elementi Statements raggiungibili da node senza attraversare un altro Statement"""
+    for c in node:
+        if c.tag == 'Statements':
+            yield c
+        elif c.tag != 'Statement':
+            for x in _child_blocks(c):
+                yield x
+
+
+def scl_compile(rs, owner, pos):
+    if owner is None or rs is None:
+        return
+    stmts = BLOCK_STMTS.setdefault(owner, [])
+    cnt = [0]
+
+    def emit(tgt, expr, guard):
+        cnt[0] += 1
+        stmts.append(dict(key=(pos, cnt[0]), target=tgt, expr=expr, guard=guard))
+
+    def block(container, guard):
+        for st in container:
+            if st.tag != 'Statement':
+                continue
+            si = st.get('SI') or ''
+            if si in ('STAss', 'STPlAss', 'STMinAss'):
+                exprs = [c for c in st if c.tag == 'Expression']
+                if len(exprs) < 2:
+                    continue
+                tgt = _scl_operand(exprs[0])
+                if tgt is None:
+                    continue
+                e = scl_ast(exprs[1])
+                if si == 'STPlAss':
+                    e = ('fn', 'ADD', (('in1', ('op', tgt)), ('in2', e)))
+                elif si == 'STMinAss':
+                    e = ('fn', 'SUB', (('IN1', ('op', tgt)), ('IN2', e)))
+                emit(tgt, e, guard)
+            elif si.startswith('IF'):
+                fold = st.find('Fold')
+                prev, cur = ('c', False), None
+                for c in (fold if fold is not None else []):
+                    if c.tag == 'Expression':
+                        cur = scl_ast(c)
+                    elif c.tag == 'Statements':
+                        if cur is not None:
+                            g_ = ('and', guard, ('and', ('not', prev), cur))
+                            prev = ('or', prev, cur)
+                            cur = None
+                        else:
+                            g_ = ('and', guard, ('not', prev))
+                        block(c, g_)
+            elif si in ('STFOR', 'STWHI', 'STREP', 'STCAS'):
+                for sb in _child_blocks(st):
+                    cnt[0] += 1
+                    block(sb, ('and', guard, ('atom', 'scl%d_%d' % (pos, cnt[0]))))
+            elif si in ('STSub',):
+                # chiamata (istanza o funzione): Program_Alarm per la posizione, uscite non seguite
+                ca = st.find('.//InstCa')
+                if ca is not None:
+                    sub = ca.find('Sub')
+                    nm_ = _norm_name(sub.get('ODN') if sub is not None else '')
+                    sig = None
+                    for p in ca.iter('Param'):
+                        sp = p.find('SymPa')
+                        if sp is not None and (sp.get('FormalName') or sp.get('ODN')) == 'SIG':
+                            sig = scl_ast(p.find('Expression'))
+                    cnt[0] += 1
+                    SCL_CALL_SITES.setdefault((pos, nm_), dict(key=(pos, cnt[0]), sig=sig, owner=owner,
+                                                               guard=guard))
+            else:
+                for sb in _child_blocks(st):
+                    block(sb, guard)
+
+    block(rs, ('c', True))
+
+
+SCL_CALL_SITES = {}
+FC_NAMES = set()
+ASSIGNED_TAILS = set()    # percorsi (e loro code, es. PRI.NrIstanza) scritti da qualche parte nel progetto
+
+
+def build_assigned_tails():
+    ASSIGNED_TAILS.clear()
+    targets = set(SCL_ASSIGNS_BY_TARGET)
+    for v in BLOCK_STMTS.values():
+        for s_ in v:
+            targets.add(_norm_name(s_['target']['text']))
+    for t in targets:
+        parts = re.sub(r'\[[^\]]*\]', '', t).split('.')
+        for i in range(1, len(parts) - 1):
+            ASSIGNED_TAILS.add('.'.join(parts[i:]))
+
+
+# ---- valutazione
+class Frame(object):
+    """esecuzione simbolica di un blocco in un contesto di chiamata"""
+
+    def __init__(self, fb, args, parent, inst, chain=None, level=None):
+        self.fb, self.args, self.parent, self.inst = fb, args or {}, parent, inst
+        self.chain, self.level = chain, level
+        self.memo = {}
+        self.sub = {}
+        self.tag = '%s@%s' % (inst or fb, id(self) % 9973)
+        self.by_t = {}
+        for s_ in BLOCK_STMTS.get(fb, []):
+            self.by_t.setdefault(_norm_name(s_['target']['text']), []).append(s_)
+        for v in self.by_t.values():
+            v.sort(key=lambda s_: s_['key'])
+
+    # valore della variabile `name` subito prima dell'istruzione con chiave idx
+    def read(self, name, idx=INF, depth=0):
+        name = _norm_name(name)
+        k = (name, idx)
+        if k in self.memo:
+            return self.memo[k]
+        BUDGET[0] -= 1
+        if BUDGET[0] < 0:
+            raise _Budget()
+        # protezione dai cicli (statica che dipende dal proprio valore precedente)
+        self.memo[k] = [(True, Rt('ciclo:' + self.tag + ':' + name, init=True))]
+        if depth > 60:
+            return self.memo[k]
+        sts = self.by_t.get(name, [])
+        if len(sts) > MAX_ASSIGN:
+            self.memo[k] = [(True, Rt(self.tag + ':' + name))]
+            return self.memo[k]
+        before = [s_ for s_ in sts if s_['key'] < idx]
+        if not before and sts and idx != INF:
+            # statica scritta piu' avanti nel blocco: valore del ciclo precedente, oppure (primo ciclo) il
+            # valore iniziale. Serve per le inizializzazioni del tipo FirstScan := FALSE in fondo al blocco.
+            prev = self.read(name, INF, depth + 1)
+            p_ = ('a', self.tag + ':primo ciclo')
+            ini_ = self.initial(name, depth)
+            if (os.environ.get('ZLATCH') and all(isinstance(x, Rt) and x.init for _, x in ini_)
+                    and self.type_default(name) is False
+                    and (BLOCK_IDENT.get(self.fb, {}).get(name) or (None, None))[1] in ('S', 'D')):
+                ini_ = [(True, False)]       # statica Bool non a ritenzione: all'avvio vale FALSE
+            v = A_norm([(F_and(p_, c), x) for c, x in ini_]
+                       + [(F_and(F_not(p_), c), x) for c, x in prev])
+        else:
+            v = self.initial(name, depth)
+            for s_ in before:
+                g_ = self.cond(s_['guard'], s_['key'], depth + 1)
+                if g_ is False:
+                    continue
+                nv = self.eval(s_['expr'], s_['key'], depth + 1)
+                if g_ is True:
+                    v = nv
+                else:
+                    v = A_norm([(F_and(g_, c), x) for c, x in nv] + [(F_and(F_not(g_), c), x) for c, x in v])
+            # booleano con condizione molto complessa (stati, temporizzatori...): lo si rappresenta con una sola
+            # condizione col nome della variabile, uguale in tutte le letture tra due scritture. Cosi' SIG e
+            # IF sullo stesso bit restano confrontabili (es. AL_XChiusoOff -> 'Off').
+            if (os.environ.get('ZNEVERSET') and before and len(before) == len(sts) and any(x is False for _, x in v)
+                    and all(x is False or (isinstance(x, Rt) and x.init and not x.label.startswith('ciclo:'))
+                            for _, x in v)):
+                v = [(True, False)]              # bit mai messo a TRUE: resta FALSE (valore iniziale)
+            if (before and len(before) == len(sts) and not os.environ.get('ZNOFIRSTSCAN')
+                    and (BLOCK_IDENT.get(self.fb, {}).get(name) or (None, None))[1] in ('S', 'D')):
+                # (CtrlK: SsPresV risulta in sezione 'D' pur stando tra le statiche)
+                fs = self.first_scan_value(name, v)
+                if fs is not None:
+                    v = fs
+            # autoritenuta (bobina con il proprio contatto, es. AL.KVOff := set OR (AL.KVOff AND NOT reset)):
+            # se senza il contributo del ciclo precedente non puo' mai diventare TRUE, resta al valore iniziale FALSE
+            if before and os.environ.get('ZLATCH') and any(x is True for _, x in v) \
+                    and self.type_default(name) is False:
+                cyc = 'ciclo:' + self.tag + ':' + name
+                tc = False
+                for c_, x_ in v:
+                    if x_ is True:
+                        tc = F_or(tc, c_)
+                if os.environ.get('ZLATCHDBG') and name == os.environ['ZLATCHDBG']:
+                    sys.stderr.write('LATCH %s atoms=%r\n' % (name, sorted(F_atoms(tc, set()))[:12]))
+                if cyc in F_atoms(tc, set()):
+                    tc0 = F_subst(tc, cyc, False, {})
+                    if tc0 is False or not F_sat(tc0, 4000):
+                        v = [(True, False)]
+            if False:
+                pass
+            elif (before and len(before) == len(sts) and os.environ.get('ZSTATICFALSE')
+                    and any(x is False for _, x in v)
+                    and all(x is False or (isinstance(x, Rt) and x.init and x.label.endswith(':' + name))
+                            for _, x in v)
+                    and (BLOCK_IDENT.get(self.fb, {}).get(name) or (None, None))[1] == 'S'
+                    and self.type_default(name) is False):
+                # statica Bool che nessuna scrittura puo' mettere a TRUE (es. CtrlK SsPresV con V non collegato):
+                # in ogni ciclo resta al valore iniziale FALSE
+                v = [(True, False)]
+            elif (before and len(v) >= 2 and all(isinstance(x, bool) or isinstance(x, Rt) for _, x in v)
+                    and any(x is True for _, x in v)):
+                ft = F_or(next(c for c, x in v if x is True),
+                          next((c for c, x in v if isinstance(x, Rt)), False))
+                tc = next(c for c, x in v if x is True)
+                if (not any(isinstance(x, Rt) and not x.init for _, x in v)) and not F_sat(tc, 4000):
+                    # mai messa a TRUE (es. sensore assente da configurazione): resta al valore iniziale FALSE
+                    v = [(True, False)]          # mai vero (es. sensore assente da configurazione)
+                elif F_size(ft) > 60 or any(isinstance(x, Rt) for _, x in v):
+                    at_ = ('a', '%s:%s@%s' % (self.tag, name, before[-1]['key']))
+                    v = [(at_, True), (F_not(at_), False)]
+        self.memo[k] = v
+        return v
+
+    def first_scan_value(self, name, v):
+        """Statica scritta solo al primo ciclo (es. CtrlK: SsPresV/SsPresK da GetSymbolName con FirstScan):
+        nei cicli successivi nessuno la tocca e mantiene il valore preso al primo ciclo (regola di Oscar).
+        Ritorna le alternative di regime, o None se la statica e' scritta anche dopo il primo ciclo."""
+        own = self.tag + ':' + name
+        fsat = [a for a in self._atoms_of(v) if a == self.tag + ':primo ciclo' or a.endswith(':FirstScan')]
+        if not fsat:
+            return None
+
+        def sub(val):
+            out = []
+            for c, x in v:
+                for a in fsat:
+                    c = F_subst(c, a, val, {})
+                if c is not False and F_sat(c, 4000):
+                    out.append((c, x))
+            return out
+        later = sub(False)
+        if not later or not all(isinstance(x, Rt) and x.init and x.label == own for _, x in later):
+            return None            # scritta anche nei cicli normali
+        first = [(c, x) for c, x in sub(True) if not (isinstance(x, Rt) and x.label == own)]
+        if not first or any(isinstance(x, Rt) for _, x in first):
+            return None
+        return A_norm(first)
+
+    @staticmethod
+    def _atoms_of(v):
+        acc = set()
+        for c, _ in v:
+            F_atoms(c, acc)
+        return acc
+
+    def instance_frame(self, text):
+        """'DB_istanza.Multi[1].Sotto.var' -> (frame dell'istanza, 'var') usando le chiamate note"""
+        parts = text.split('.')
+        db = parts[0]
+        c = INST_INDEX.get('by_db', {}).get(db)
+        if not c:
+            return None, None
+        chain = [(c['callee'], c['args'], c['owner'], db)]
+        cur = c['callee']
+        k = 1
+        while k < len(parts):
+            m_ = INST_INDEX.get('multi', {}).get((cur, parts[k]))
+            if not m_:
+                break
+            chain.append((m_['callee'], m_['args'], cur, parts[k]))
+            cur = m_['callee']
+            k += 1
+        rest = '.'.join(parts[k:])
+        if not rest:
+            return None, None
+        return frames_for_chain(chain), rest
+
+    def global_value(self, text):
+        fr_, rest_ = self.instance_frame(text)
+        if fr_ is not None and fr_ is not self:
+            v = fr_.read(rest_, INF)
+            if any(not isinstance(x, Rt) for _, x in v):
+                return v
+        # variabile globale scritta dal codice di un blocco (es. nome HMI composto da RifSym nel chiamante)
+        ws = global_writers().get(text)
+        if ws and len(ws) == 1:
+            blk = next(iter(ws))
+            fr = GLOBAL_FRAMES.get(blk)
+            if fr is None:
+                fr = GLOBAL_FRAMES[blk] = Frame(blk, {}, None, None)
+            if fr is not self:
+                v = fr.read(text, INF)
+                if any(not isinstance(x, Rt) for _, x in v):
+                    return v
+        root = text.split('.')[0]
+        if root in DB_DBNAMES:
+            v = db_value(text)
+            if v is not None:
+                return [(True, v)]
+            if not ws:
+                # variabile di DB che nessun blocco scrive: resta al valore iniziale
+                return [(True, Rt('g:' + text, init=True))]
+        return [(True, Rt('g:' + text))]
+
+    def initial(self, name, depth=0):
+        root = name.split('.')[0]
+        rest = name[len(root):]
+        a = self.args.get(name)
+        exact = a is not None
+        if a is None:
+            a = self.args.get(root)
+        if a is not None:
+            if isinstance(a, tuple) and a[0] == 'alts':
+                return a[1] if exact else [(True, Rt(self.tag + ':' + name))]
+            kd = a.get('kind')
+            sfx = '' if exact else rest
+            if kd == 'const':
+                v = parse_literal(str(a.get('lit', a.get('value'))))
+                return [(True, v)] if not sfx else [(True, Rt(self.tag + ':' + name))]
+            if kd == 'local' and self.parent is not None:
+                # valore nel punto della chiamata (es. LNrIstanza riassegnata prima di ogni chiamata in Campo_ACC)
+                ck = CALL_POS.get(id(self.args), INF) if not os.environ.get('ZNOCALLPOS') else INF
+                return self.parent.read(a['text'] + sfx, ck, depth + 1)
+            if kd in GLOBAL_KINDS:
+                return self.global_value(_norm_name(a['text']) + sfx)
+            if kd in ('AufDBBlock', 'DepDBBlock') and sfx:
+                # DB passato come parametro (es. DBM_Carro := "Carro01.DBM_Carro"): valore iniziale del membro,
+                # con la disposizione dell'accesso vista in questo blocco o in un blocco chiamato
+                ent = BLOCK_IDENT.get(self.fb, {}).get(name)
+                if not ent:
+                    ent = next((v for b_, d_ in BLOCK_IDENT.items() for k_, v in d_.items() if k_ == name), None)
+                v = db_value_at(_norm_name(a['text']), ent[0]) if ent else None
+                if v is not None:
+                    return [(True, v)]
+                return self.global_value(_norm_name(a['text']) + sfx)
+            if kd == 'none' and not os.environ.get('ZX3'):
+                # ingresso non collegato: resta il valore iniziale dell'istanza (FALSE / 0 / '')
+                dv = self.type_default(name)
+                return [(True, dv if dv is not None else Unset(0))]
+            return [(True, Rt(self.tag + ':' + name, init=True))]
+        if rest and self.by_t.get(root):
+            rv = self.read(root, INF, depth + 1)
+            refs = [x for _, x in rv if isinstance(x, Ref)]
+            if refs and len({(id(x.frame), x.op.get('text')) for x in refs}) == 1:
+                ref = refs[0]
+                o = ref.op
+                if o['kind'] == 'local':
+                    return ref.frame.read(_norm_name(o['text']) + rest, INF, depth + 1)
+                if o['kind'] in GLOBAL_KINDS:
+                    return self.global_value(_norm_name(o['text']) + rest)
+        ov = self.overlay(name)
+        if ov is not None:
+            return ov
+        if self.chain is not None and self.level is not None:
+            v = scl_value(self.chain, self.level, name)
+            if v is not None:
+                return [(True, v)]
+        if self.parent is not None and self.inst and not os.environ.get('ZNOPARENTSTAT'):
+            # statica dell'istanza scritta dal chiamante (KOP: Ret_Val di SumRifSym -> UnitF_ChiApe.HMI.Stato.NomeXPos1)
+            full = '%s.%s' % (self.inst, name)
+            if self.parent.by_t.get(full):
+                ck = CALL_POS.get(id(self.args), INF)
+                v = self.parent.read(full, ck, depth + 1)
+                if any(not isinstance(x, Rt) for _, x in v):
+                    return v
+        assigned_elsewhere = ((self.inst and SCL_ASSIGNS_BY_TARGET.get('%s.%s' % (self.inst, name)))
+                              or ('.' in name and name in ASSIGNED_TAILS))
+        if not assigned_elsewhere and not self.by_t.get(name) and '.' in name and root not in self.args:
+            # membro di una statica che nessun codice scrive (es. PRI.CCtAll1): valore iniziale FALSE
+            ent_ = BLOCK_IDENT.get(self.fb, {}).get(name)
+            dv = self.type_default(name)
+            if not os.environ.get('ZX2') and dv is not None and ent_ and ent_[1] not in ('I', 'U', 'O'):
+                # (anche numerici: es. PRI.NrIstanza mai scritto -> 0, vale NrIstanza)
+                return [(True, dv)]
+        return [(True, Rt(self.tag + ':' + name, init=not assigned_elsewhere))]
+
+    def type_default(self, name):
+        ent = BLOCK_IDENT.get(self.fb, {}).get(name)
+        if not ent:
+            return None
+        ty = (ent[0][-1][3] or '') if ent[0] else ''
+        if ty.startswith('Bool'):
+            return False
+        if re.match(r'(U?S?D?L?Int|Byte|Word|DWord|LWord):', ty):
+            return 0
+        return None
+
+    def overlay(self, name):
+        """variabile AT sovrapposta a un parametro di ingresso (es. Conf.oXPos1Pr su Config: Word)"""
+        if '.' not in name:
+            return None
+        ent = BLOCK_IDENT.get(self.fb, {}).get(name)
+        if not ent:
+            return None
+        aol, sect = ent
+        if sect not in ('I', None) or len(aol) != 2:
+            return None
+        (rn, rbo, rbs, rty), (mn, mbo, mbs, mty) = aol
+        if not (rty or '').startswith('Struct') or mbs != 1 or name.split('.')[0] in self.args:
+            return None
+        cands = [a for a in self.args.values() if isinstance(a, dict) and a.get('kind') == 'const'
+                 and (a.get('ctype') or '') in ({16: ('Word', 'Int', 'UInt'), 8: ('Byte', 'SInt', 'USInt'),
+                                                  32: ('DWord', 'DInt', 'UDInt')}.get(rbs, ()))]
+        cands = [a for a in cands if (a.get('ctype') or '') in ('Word', 'Byte', 'DWord')] or cands
+        if len(cands) != 1:
+            return None
+        v = parse_literal(str(cands[0].get('value')))
+        if isinstance(v, Rt):
+            return None
+        nbytes = rbs // 8
+        byte, bit = mbo // 8, mbo % 8
+        return [(True, bool((int(v) >> ((nbytes - 1 - byte) * 8 + bit)) & 1))]
+
+    def inst_path(self):
+        """nome completo dell'istanza (DB.istanza[.sotto-istanza]) come lo restituisce GetInstanceName"""
+        if self.inst is None:
+            return None
+        if self.parent is None:
+            return self.inst
+        pp = self.parent.inst_path()
+        return None if pp is None else '%s.%s' % (pp, self.inst)
+
+    def sym_of(self, o, depth=0):
+        if depth > 20 or o is None:
+            return None
+        if o['kind'] == 'SimpleAccess':
+            return '"%s"' % _norm_name(o['text'])      # variabile PLC: il nome puo' contenere '.' (LV83.00)
+        if o['kind'] in GLOBAL_KINDS:
+            t = _norm_name(o['text'])
+            root = t.split('.')[0]
+            return '"%s"%s' % (root, t[len(root):])
+        if o['kind'] == 'none':
+            return ''
+        if o['kind'] != 'local':
+            return None
+        name = _norm_name(o['text'])
+        root = name.split('.')[0]
+        a = self.args.get(root)
+        if a is None:
+            ent_ = BLOCK_IDENT.get(self.fb, {}).get(name) or BLOCK_IDENT.get(self.fb, {}).get(root)
+            if ent_ and ent_[1] not in ('I', 'O', 'U') and not os.environ.get('ZNOLOCALSYM'):
+                # variabile interna del blocco chiamante (statica/temp): non e' un I/O fisico, il nome non ha
+                # riferimento allo schema (PosEV "virtuale" che segue un blocco MC: XPos = #ManipPosAva)
+                return '#' + name
+            return None
+        if isinstance(a, tuple):
+            return self.parent.sym_of(a[2], depth + 1) if len(a) > 2 and self.parent is not None else None
+        if a['kind'] == 'none':
+            return ''
+        if a['kind'] in GLOBAL_KINDS or a['kind'] == 'local':
+            sub = dict(a, text=a['text'] + name[len(root):])
+            if a['kind'] in GLOBAL_KINDS:
+                return self.sym_of(sub, depth + 1)
+            return self.parent.sym_of(sub, depth + 1) if self.parent is not None else None
+        return None
+
+    def eval(self, ast, idx, depth=0):
+        t = ast[0]
+        if depth > 80:
+            return [(True, Rt('profondita'))]
+        if t == 'c':
+            return [(True, ast[1])]
+        if t == 'none':
+            return [(True, Rt('non collegato', init=True))]
+        if t == 'rt':
+            return [(True, Rt(ast[1]))]
+        if t == 'refpath':
+            def lookup_(n):
+                vs = self.read(n, idx, depth + 1) if n.split('.')[0] not in DB_DBNAMES else self.global_value(n)
+                if len(vs) == 1 and not isinstance(vs[0][1], Rt):
+                    return vs[0][1]
+                return None
+            pth = scl_ref_path(ast[1], lookup_)
+            if not pth:
+                return [(True, Rt('riferimento'))]
+            kd_ = 'global' if pth.split('.')[0].split('[')[0] in DB_DBNAMES else 'local'
+            return [(True, Ref(self, dict(kind=kd_, text=pth)))]
+        if t == 'ref':
+            if ast[1][0] == 'op':
+                return [(True, Ref(self, ast[1][1]))]
+            return [(True, Rt('riferimento'))]
+        if t == 'instname':
+            p_ = self.inst_path()
+            return [(True, p_ if p_ is not None else Rt('nome istanza'))]
+        if t == 'op':
+            o = ast[1]
+            if o['kind'] == 'const':
+                return [(True, parse_literal(str(o.get('lit', o.get('value')))))]
+            if o['kind'] == 'local':
+                return self.read(o['text'], idx, depth + 1)
+            if o['kind'] in GLOBAL_KINDS:
+                return self.global_value(_norm_name(o['text']))
+            return [(True, Rt('op ' + str(o.get('text'))))]
+        if t in ('and', 'or', 'not', 'cmp', 'lit', 'atom'):
+            return A_from_formula(self.cond(ast, idx, depth + 1))
+        if t == 'sym':
+            s_ = self.sym_of(ast[1])
+            if s_ is None:
+                root_ = _norm_name(ast[1].get('text')).split('.')[0]
+                if self.args and root_ not in self.args and ast[1].get('kind') == 'local':
+                    # chiamata nota ma ingresso collegato a logica (non a un tag): nessun riferimento
+                    s_ = ''
+                else:
+                    return [(True, Rt('simbolo ' + str(ast[1].get('text'))))]
+            res = []
+            for c, n in self.eval(ast[2], idx, depth + 1):
+                if isinstance(n, Rt):
+                    res.append((c, s_))
+                    continue
+                n = int(_num(n))
+                res.append((c, s_[:n] if n > 0 else (s_[n:] if n < 0 else s_)))
+            return A_norm(res)
+        if t == 'fn':
+            return self.fn(ast[1], ast[2], idx, depth)
+        if t == 'callout':
+            return self.callout(ast, idx, depth)
+        if t == 'legacy':
+            def lookup(n):
+                vs = self.read(n, idx, depth + 1) if n.split('.')[0] not in DB_DBNAMES else self.global_value(n)
+                if len(vs) == 1 and not isinstance(vs[0][1], Rt):
+                    return vs[0][1]
+                return None
+            v = scl_eval(ast[1], lookup)
+            return [(True, v if v is not None else Rt('espressione'))]
+        return [(True, Rt('?' + str(t)))]
+
+    def fn(self, name, pins, idx, depth):
+        vals = [(p, self.eval(a, idx, depth + 1)) for p, a in pins]
+        if name in NARY:
+            if not vals:
+                return [(True, Rt(name))]
+            acc = vals[0][1]
+            for _, b in vals[1:]:
+                acc = self._map2(acc, b, NARY[name])
+            return acc
+        f = STR_FUNCS.get(name)
+        if f is None and re.fullmatch(r'[A-Z]+_TO_[A-Z]+', name):
+            f = lambda p, nm=name: _conv(nm, p.get('IN', next(iter(p.values())) if p else None))
+        if f is None:
+            return [(True, Rt('fn ' + name))]
+        combos = [(True, {})]
+        for p, A in vals:
+            new = []
+            for c, d in combos:
+                for c2, v in A:
+                    cc = F_and(c, c2)
+                    if cc is False:
+                        continue
+                    d2 = dict(d)
+                    d2[p] = v
+                    new.append((cc, d2))
+            combos = new[:64]
+        out = []
+        for c, d in combos:
+            rts = [v for v in d.values() if isinstance(v, Rt)]
+            if rts:
+                # valore non noto: si propaga (anche il contrassegno "mai assegnata")
+                out.append((c, rts[0] if all(x.init for x in rts) or len(d) == 1 else Rt('fn ' + name)))
+                continue
+            try:
+                r = f(d)
+            except Exception:
+                r = Rt('fn ' + name)
+            out.append((c, r))
+        return A_norm(out)
+
+    def _map2(self, A, B, fn):
+        out = []
+        for ca, va in A:
+            for cb, vb in B:
+                c = F_and(ca, cb)
+                if c is False:
+                    continue
+                if isinstance(va, Rt) or isinstance(vb, Rt):
+                    out.append((c, va if isinstance(va, Rt) else vb))
+                    continue
+                try:
+                    out.append((c, fn(va, vb)))
+                except Exception:
+                    out.append((c, Rt('op')))
+        return A_norm(out)
+
+    def callout(self, ast, idx, depth):
+        _, callee, inst, pins, outpin = ast
+        if callee not in BLOCK_STMTS:
+            return [(True, Rt('chiamata ' + str(callee)))]
+        key = (callee, inst, idx)
+        fr = self.sub.get(key)
+        if fr is None:
+            args = {}
+            for p, a in pins:
+                args[p] = ('alts', self.eval(a, idx, depth + 1), a[1] if a[0] == 'op' else None)
+            fr = Frame(callee, args, self, inst)
+            self.sub[key] = fr
+        tgt = callee if outpin == 'Ret_Val' and fr.by_t.get(callee) else outpin
+        return fr.read(tgt, INF, depth + 1)
+
+    def cond(self, ast, idx, depth=0):
+        t = ast[0]
+        if depth > 80:
+            return ('a', 'profondita')
+        if t == 'c':
+            return bool(ast[1]) if not isinstance(ast[1], Rt) else ('a', ast[1].label)
+        if t == 'and':
+            a = self.cond(ast[1], idx, depth + 1)
+            if a is False:
+                return False
+            return F_and(a, self.cond(ast[2], idx, depth + 1))
+        if t == 'or':
+            a = self.cond(ast[1], idx, depth + 1)
+            if a is True:
+                return True
+            return F_or(a, self.cond(ast[2], idx, depth + 1))
+        if t == 'not':
+            return F_not(self.cond(ast[1], idx, depth + 1))
+        if t == 'atom':
+            return ('a', self.tag + ':' + ast[1])
+        if t == 'lit':
+            return A_formula(self.eval(ast[1], idx, depth + 1))
+        if t in ('rt', 'instname'):
+            return A_formula(self.eval(ast, idx, depth + 1))
+        if t == 'cmp':
+            A = self.eval(ast[2], idx, depth + 1)
+            B = self.eval(ast[3], idx, depth + 1)
+            f = False
+            for ca, va in A:
+                for cb, vb in B:
+                    c = F_and(ca, cb)
+                    if c is False:
+                        continue
+                    if isinstance(va, Rt) or isinstance(vb, Rt):
+                        lit = ('a', 'cmp:%s %s %s' % (va.label if isinstance(va, Rt) else va, ast[1],
+                                                      vb.label if isinstance(vb, Rt) else vb))
+                    else:
+                        try:
+                            lit = bool(_cmp_vals(ast[1], va, vb))
+                        except Exception:
+                            lit = ('a', 'cmp?')
+                    f = F_or(f, F_and(c, lit))
+            return f
+        return A_formula(self.eval(ast, idx, depth + 1))
+
+
+FRAME_CACHE = {}
+CALL_POS = {}          # id(argomenti di una chiamata KOP) -> chiave della rete: i parametri si leggono li'
+GLOBAL_FRAMES = {}
+INST_INDEX = {}
+UNNAMED_USED = set()
+_GW = {}
+
+
+def global_writers():
+    if not _GW.get('built'):
+        _GW.clear()
+        _GW['built'] = True
+        for blk, sts in BLOCK_STMTS.items():
+            for s_ in sts:
+                if s_['target'].get('kind') in GLOBAL_KINDS:
+                    _GW.setdefault(_norm_name(s_['target']['text']), set()).add(blk)
+    return _GW
+
+
+def frames_for_chain(chain):
+    """Frame del blocco piu' interno della catena (fb, args, chiamante, istanza), con i genitori"""
+    parent = None
+    key = ()
+    for lvl, el in enumerate(chain):
+        fb, args, caller, inst = (tuple(el) + (None,))[:4]
+        key = key + ((fb, id(args), inst),)
+        fr = FRAME_CACHE.get(key)
+        if fr is None:
+            fr = Frame(fb, args, parent, inst, chain=chain[:lvl + 1], level=lvl)
+            FRAME_CACHE[key] = fr
+        parent = fr
+    return parent
+
+
+def interp_operand(op, chain, site):
+    """valore di un operando SD_n con l'interprete: None se non determinabile staticamente"""
+    if not chain or op is None:
+        return None
+    fr = frames_for_chain(chain)
+    if fr is None or not fr.by_t and not BLOCK_STMTS.get(fr.fb):
+        return None
+    idx = site['key'] if site else INF
+    if op['kind'] == 'const':
+        return None
+    if op['kind'] != 'local':
+        return None
+    BUDGET[0] = 20000
+    try:
+        alts = fr.read(op['text'], idx)
+    except (RecursionError, _Budget):
+        FRAME_CACHE.clear()          # memorie dei frame incomplete: si ricomincia
+        GLOBAL_FRAMES.clear()
+        return None
+    known = [(c, v) for c, v in alts if not isinstance(v, Rt)]
+    if not known:
+        if alts and all(isinstance(v, Rt) and v.init for c, v in alts) \
+                and 'string' in (CURRENT.get('sd_fmt') or '').lower():
+            return [(True, '')]          # stringa mai scritta (es. simbolo di un ingresso non collegato)
+        return None
+    # valori mai assegnati (valore iniziale) esclusi; quelli di runtime restano come alternative non note
+    if all(isinstance(v, str) for c, v in known):
+        # stringa mai scritta su quel percorso: valore iniziale '' "debole", usato solo nelle combinazioni
+        # dove nessun valore calcolato e' possibile (si conserva la correlazione tra i campi)
+        alts = A_norm([(c, WeakStr('') if isinstance(v, Rt) and v.init else v) for c, v in alts])
+    else:
+        alts = [(c, v) for c, v in alts if not (isinstance(v, Rt) and v.init)]
+    return alts
+
+
+def interp_sig(chain, site):
+    if not chain or not site or site.get('sig') is None:
+        return True
+    fr = frames_for_chain(chain)
+    BUDGET[0] = 20000
+    try:
+        f = fr.cond(('lit', site['sig']) if site['sig'][0] not in ('and', 'or', 'not', 'cmp', 'lit', 'atom')
+                    else site['sig'], site['key'])
+    except (RecursionError, _Budget):
+        FRAME_CACHE.clear()
+        return True
+    if f is False:
+        SIG_NEVER[0] = True       # SIG mai vero (es. CtrlK con V non collegato: SsPresV resta FALSE)
+        return True
+    return f
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('zap')
+    ap.add_argument('-o', '--out')
+    ap.add_argument('--segnaposto', choices=['doc', 'tag'], default='doc',
+                    help="valori runtime nel testo: 'doc' = x.xx / ... (predefinito), 'tag' = nome variabile")
+    ap.add_argument('--verificati', help="file JSON con gli avvisi gia' controllati (restano visibili come verificati)")
+    ap.add_argument('--lingue', help="lingue da controllare, es. it-IT,en-US (predefinito: lingue attive del progetto)")
+    a = ap.parse_args()
+    global PLACEHOLDER_MODE, LANG_OVERRIDE
+    PLACEHOLDER_MODE = a.segnaposto
+    if a.lingue:
+        inv = {v: k for k, v in LCID_NAMES.items()}
+        LANG_OVERRIDE = [inv[x.strip()] for x in a.lingue.split(',') if x.strip() in inv]
+    if a.verificati:
+        load_verified(a.verificati)
+    res = extract(a.zap)
+    s = json.dumps(res, indent=1, ensure_ascii=False)
+    if a.out:
+        open(a.out, 'w', encoding='utf-8').write(s)
+    else:
+        print(s)
+
+
+if __name__ == '__main__':
+    main()

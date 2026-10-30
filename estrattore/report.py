@@ -1,0 +1,309 @@
+"""Elaborazione dei risultati del motore: classificazione degli avvisi, spunte "verificato",
+confronto con l'estrazione precedente ed esportazione in Excel."""
+import datetime
+import json
+import os
+import re
+
+from openpyxl import Workbook
+from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+from openpyxl.utils import get_column_letter
+
+# ---------------------------------------------------------------------------------------------- avvisi
+# Gravita': 1 = errore probabile nel progetto, 2 = da verificare, 3 = informativo
+CATEGORIES = [
+    # (codice, descrizione, gravita', funzione che riconosce l'avviso)
+    ('testo_assente', 'Richiamo a un testo assente nell\'elenco', 1, None),
+    ('collegamento_hmi', 'Nome scritto in una struttura HMI che il blocco non usa', 1,
+     lambda w: w.startswith('collegamento HMI')),
+    ('sensore_incrociato', 'Nome del sensore incrociato tra le posizioni', 1,
+     lambda w: w.startswith('nome sensore incrociato')),
+    ('ingresso_logica', 'Ingresso del simbolo collegato tramite logica senza blocco simbolo', 1,
+     lambda w: w.startswith('ingresso ') and 'logica' in w),
+    ('non_collegato', 'Parametro non collegato o valore non determinato', 1, None),
+    ('nomi', 'Nome del sensore e posizione non concordano', 2, lambda w: w.startswith('nomi')),
+    ('rete_non_trovata', 'Rete dell\'allarme non trovata: testo da verificare in TIA', 2,
+     lambda w: w.startswith('rete Program_Alarm') and 'non trovata' in w),
+]
+CAT_BY_CODE = {c[0]: c for c in CATEGORIES}
+GRAVITA = {1: 'Errore probabile', 2: 'Da verificare', 3: 'Informativo'}
+
+
+def alarm_key(a):
+    return '%s|%s|%s' % (a.get('cpu'), a.get('db'), a.get('instance'))
+
+
+def all_texts(a):
+    vs = a.get('variants') or []
+    return [v['text'] for v in vs] if vs else [a.get('text') or '']
+
+
+def checks_of(a):
+    """[(codice, gravita', testo dell'avviso)] per un allarme richiamato e generabile"""
+    out = []
+    texts = all_texts(a)
+    for t in texts:
+        for m in re.finditer(r'\[valore (\d+) non in elenco ([^\]]+)\]', t or ''):
+            out.append(('testo_assente', 1, 'Valore %s assente nell\'elenco di testi %s' % (m.group(1), m.group(2))))
+        for m in re.finditer(r'<([^>]+)>', t or ''):
+            out.append(('non_collegato', 1, 'Campo non risolto: %s' % m.group(1)))
+    for w in a.get('warnings') or []:
+        for code, _d, grav, fn in CATEGORIES:
+            if fn and fn(w):
+                out.append((code, grav, w))
+                break
+    seen, res = set(), []
+    for c in out:
+        if c[2] not in seen:
+            seen.add(c[2])
+            res.append(c)
+    return res
+
+
+def missing_translations(a):
+    for w in a.get('warnings') or []:
+        if w.startswith('testo non tradotto in:'):
+            return [x.strip() for x in w.split(':', 1)[1].split(',') if x.strip()]
+    return []
+
+
+class Risultato(object):
+    """Risultato di un'estrazione con le viste che servono all'app."""
+
+    def __init__(self, data, zap_path=None):
+        self.data = data
+        self.zap_path = zap_path
+        self.alarms = data.get('alarms', [])
+        self.languages = data.get('languages', [])
+
+    @property
+    def documentati(self):
+        """allarmi per la documentazione: richiamati e generabili"""
+        return [a for a in self.alarms if a.get('called') and a.get('activatable', True)]
+
+    @property
+    def riserve(self):
+        return [a for a in self.alarms if not a.get('called')]
+
+    @property
+    def non_generati(self):
+        """allarmi interi o varianti che il codice non puo' far scattare"""
+        return [a for a in self.alarms if a.get('called') and (not a.get('activatable', True) or a.get('variants_excluded'))]
+
+    def controlli(self, verificati=None):
+        """[dict(gravita, categoria, cpu, numero, istanza, avviso, verificato, nota)] ordinati per gravita'"""
+        verificati = verificati or {}
+        out = []
+        for a in self.documentati:
+            for code, grav, testo in checks_of(a):
+                v = verificati.get(alarm_key(a), {}).get(testo)
+                out.append(dict(gravita=grav, categoria=CAT_BY_CODE[code][1], codice=code, cpu=a.get('cpu'),
+                                numero=a.get('number'), istanza=a.get('instance'), db=a.get('db'),
+                                avviso=testo, verificato=bool(v), nota=(v or {}).get('nota') or '',
+                                chiave=alarm_key(a)))
+        out.sort(key=lambda c: (c['verificato'], c['gravita'], c['cpu'] or '', c['numero'] or 0))
+        return out
+
+    def traduzioni(self):
+        """{lingua: [allarmi senza traduzione]}"""
+        res = {}
+        for a in self.documentati:
+            for l in missing_translations(a):
+                res.setdefault(l, []).append(a)
+        return res
+
+
+# ---------------------------------------------------------------------------------------------- verificati
+def percorso_verificati(zap_path):
+    base = os.path.splitext(os.path.basename(zap_path))[0]
+    base = re.sub(r'_\d{8}_\d{4}$', '', base)        # Comipont2600_20261030_1535 -> Comipont2600
+    return os.path.join(os.path.dirname(os.path.abspath(zap_path)), base + '_verificati.json')
+
+
+def carica_verificati(path):
+    """{chiave allarme: {testo avviso: dict(nota, chi, data)}}"""
+    res = {}
+    if path and os.path.exists(path):
+        with open(path, encoding='utf-8') as f:
+            for e in json.load(f):
+                k = '%s|%s|%s' % (e.get('cpu'), e.get('db'), e.get('istanza'))
+                res.setdefault(k, {})[e.get('avviso')] = dict(nota=e.get('nota'), chi=e.get('chi'), data=e.get('data'))
+    return res
+
+
+def salva_verificati(path, verificati):
+    lst = []
+    for k, d in sorted(verificati.items()):
+        cpu, db, ist = k.split('|', 2)
+        for avv, info in sorted(d.items()):
+            lst.append(dict(cpu=cpu, db=db, istanza=ist, avviso=avv, nota=info.get('nota'),
+                            chi=info.get('chi'), data=info.get('data')))
+    with open(path, 'w', encoding='utf-8') as f:
+        json.dump(lst, f, ensure_ascii=False, indent=1)
+
+
+# ---------------------------------------------------------------------------------------------- confronto
+def percorso_storico(zap_path):
+    base = os.path.splitext(os.path.basename(zap_path))[0]
+    base = re.sub(r'_\d{8}_\d{4}$', '', base)
+    d = os.path.join(os.path.dirname(os.path.abspath(zap_path)), base + '_estrazioni')
+    return d
+
+
+def salva_estrazione(zap_path, data):
+    d = percorso_storico(zap_path)
+    os.makedirs(d, exist_ok=True)
+    nome = datetime.datetime.now().strftime('%Y%m%d_%H%M%S') + '_' + os.path.basename(zap_path) + '.json'
+    p = os.path.join(d, nome)
+    with open(p, 'w', encoding='utf-8') as f:
+        json.dump(data, f, ensure_ascii=False)
+    return p
+
+
+def estrazione_precedente(zap_path, attuale=None):
+    d = percorso_storico(zap_path)
+    if not os.path.isdir(d):
+        return None
+    files = sorted(f for f in os.listdir(d) if f.endswith('.json'))
+    if attuale:
+        files = [f for f in files if os.path.join(d, f) != attuale]
+    return os.path.join(d, files[-1]) if files else None
+
+
+def confronta(vecchio, nuovo):
+    """differenze tra due estrazioni (solo allarmi documentati): nuovi, tolti, testi cambiati"""
+    def idx(r):
+        return {(a.get('cpu'), a.get('db'), a.get('instance')): a for a in r.documentati}
+    o, n = idx(vecchio), idx(nuovo)
+    nuovi = [n[k] for k in n if k not in o]
+    tolti = [o[k] for k in o if k not in n]
+    cambiati = []
+    for k in n:
+        if k in o:
+            to, tn = all_texts(o[k]), all_texts(n[k])
+            if to != tn or o[k].get('number') != n[k].get('number') or o[k].get('class_name') != n[k].get('class_name'):
+                cambiati.append((o[k], n[k]))
+    key = lambda a: (a.get('cpu') or '', a.get('number') or 0)
+    return dict(nuovi=sorted(nuovi, key=key), tolti=sorted(tolti, key=key),
+                cambiati=sorted(cambiati, key=lambda p: key(p[1])))
+
+
+# ---------------------------------------------------------------------------------------------- Excel
+F = 'Arial'
+HDR = PatternFill('solid', fgColor='1F3864')
+GRAV_FILL = {1: PatternFill('solid', fgColor='F8CBAD'), 2: PatternFill('solid', fgColor='FFE699'),
+             3: PatternFill('solid', fgColor='DDEBF7')}
+OK_FILL = PatternFill('solid', fgColor='E2EFDA')
+thin = Side(style='thin', color='BFBFBF')
+BRD = Border(left=thin, right=thin, top=thin, bottom=thin)
+
+
+def _sheet(wb, title, headers, widths, rows, fills=None, nota=None):
+    ws = wb.create_sheet(title)
+    r0 = 1
+    if nota:
+        ws.cell(row=1, column=1, value=nota).font = Font(name=F, italic=True, size=9)
+        r0 = 3
+    for i, (h, w) in enumerate(zip(headers, widths), 1):
+        c = ws.cell(row=r0, column=i, value=h)
+        c.font = Font(name=F, bold=True, color='FFFFFF')
+        c.fill = HDR
+        c.alignment = Alignment(wrap_text=True, vertical='center')
+        c.border = BRD
+        ws.column_dimensions[get_column_letter(i)].width = w
+    for j, row in enumerate(rows):
+        for i, v in enumerate(row, 1):
+            c = ws.cell(row=r0 + 1 + j, column=i, value=v)
+            c.font = Font(name=F, size=9)
+            c.alignment = Alignment(wrap_text=True, vertical='top')
+            c.border = BRD
+            if fills and fills[j]:
+                c.fill = fills[j]
+    ws.freeze_panes = ws.cell(row=r0 + 1, column=1)
+    if rows:
+        ws.auto_filter.ref = 'A%d:%s%d' % (r0, get_column_letter(len(headers)), r0 + len(rows))
+    return ws
+
+
+def esporta_excel(path, ris, lingue, verificati=None, confronto=None, progetto=''):
+    """Elenco per la documentazione + controlli + traduzioni + non generati + riserve (+ confronto)"""
+    wb = Workbook()
+    info = wb.active
+    info.title = 'Informazioni'
+    righe = [
+        ('Estrazione allarmi di programma', True),
+        ('Progetto: %s' % progetto, False),
+        ('Data: %s' % datetime.datetime.now().strftime('%d/%m/%Y %H:%M'), False),
+        ('Lingue: %s' % ', '.join(lingue), False),
+        ('CPU: %s' % ', '.join(ris.data.get('cpus', [])), False),
+        ('', False),
+        ('Allarmi documentati (richiamati e generabili): %d' % len(ris.documentati), False),
+        ('Allarmi o varianti non generabili (collegamenti mancanti): %d' % len(ris.non_generati), False),
+        ('Riserve (istanze non richiamate dal programma): %d' % len(ris.riserve), False),
+        ('', False),
+        ('Perimetro: %s' % ris.data.get('perimetro', ''), False),
+        ('Allarmi esclusi: oggetti tecnologici %s, S7-GRAPH automatici %s' % (
+            ris.data.get('excluded_technology_object_alarms', 0), ris.data.get('excluded_graph_alarms', 0)), False),
+        ('Valori a runtime: x / x.xx = valore numerico, [NomeElenco] = voce di elenco scelta a runtime.', False),
+    ]
+    for i, (t, b) in enumerate(righe, 1):
+        info.cell(row=i, column=1, value=t).font = Font(name=F, bold=b, size=13 if i == 1 else 10)
+    info.column_dimensions['A'].width = 110
+
+    # elenco per la documentazione: una riga per variante
+    key = lambda a: (a.get('cpu') or '', a.get('number') or 0)
+    rows = []
+    for a in sorted(ris.documentati, key=key):
+        vs = a.get('variants') or [dict(text=a.get('text'), texts_by_language=a.get('texts_by_language') or {})]
+        for v in vs:
+            tl = v.get('texts_by_language') or {}
+            rows.append([a.get('cpu'), a.get('number'), a.get('class_name'),
+                         'sì' if a.get('ack') else ('no' if a.get('ack') is not None else '')]
+                        + [tl.get(l) if tl.get(l) is not None else ('' if l in tl else (v.get('text') if l == a.get('base_language') else ''))
+                           for l in lingue] + [a.get('instance')])
+    _sheet(wb, 'Allarmi', ['CPU', 'N°', 'Classe', 'Conferma'] + ['Testo %s' % l for l in lingue] + ['Istanza (riferimento)'],
+           [12, 7, 18, 9] + [70] * len(lingue) + [40], rows,
+           nota='Una riga per ogni messaggio (le varianti ON/OFF di uno stesso allarme hanno lo stesso numero).')
+
+    ctr = ris.controlli(verificati)
+    _sheet(wb, 'Controlli', ['Gravità', 'Categoria', 'CPU', 'N°', 'Istanza', 'Avviso', 'Verificato', 'Nota'],
+           [16, 34, 12, 7, 40, 90, 10, 40],
+           [[GRAVITA[c['gravita']], c['categoria'], c['cpu'], c['numero'], c['istanza'], c['avviso'],
+             'sì' if c['verificato'] else '', c['nota']] for c in ctr],
+           fills=[OK_FILL if c['verificato'] else GRAV_FILL[c['gravita']] for c in ctr])
+
+    tr = ris.traduzioni()
+    rows = []
+    for l in sorted(tr):
+        if l not in lingue:
+            continue
+        for a in sorted(tr[l], key=key):
+            rows.append([l, a.get('cpu'), a.get('number'), a.get('instance'), all_texts(a)[0]])
+    _sheet(wb, 'Traduzioni mancanti', ['Lingua', 'CPU', 'N°', 'Istanza', 'Testo (lingua base)'], [10, 12, 7, 40, 90], rows)
+
+    rows = []
+    for a in sorted(ris.non_generati, key=key):
+        tutto = not a.get('activatable', True)
+        motivo = [w for w in a.get('warnings') or [] if 'non attivabile' in w or 'senza sensore' in w]
+        for t in a.get('variants_excluded') or all_texts(a):
+            rows.append([a.get('cpu'), a.get('number'), a.get('instance'), t,
+                         'allarme intero' if tutto else 'solo questa variante', '; '.join(motivo)])
+    _sheet(wb, 'Non generati', ['CPU', 'N°', 'Istanza', 'Testo', 'Esclusione', 'Motivo'], [12, 7, 40, 80, 18, 60], rows,
+           nota='Allarmi o varianti che il codice non può far scattare (sensore, feedback o ingresso non collegato): esclusi dall\'elenco.')
+
+    _sheet(wb, 'Riserve', ['CPU', 'N°', 'Istanza', 'Testo'], [12, 7, 50, 90],
+           [[a.get('cpu'), a.get('number'), a.get('instance'), all_texts(a)[0]] for a in sorted(ris.riserve, key=key)],
+           nota='Istanze dichiarate ma non richiamate dal programma (riserve): non compaiono nell\'elenco.')
+
+    if confronto:
+        rows = []
+        for a in confronto['nuovi']:
+            rows.append(['nuovo', a.get('cpu'), a.get('number'), a.get('instance'), '', '\n'.join(all_texts(a))])
+        for a in confronto['tolti']:
+            rows.append(['tolto', a.get('cpu'), a.get('number'), a.get('instance'), '\n'.join(all_texts(a)), ''])
+        for o, n in confronto['cambiati']:
+            rows.append(['cambiato', n.get('cpu'), n.get('number'), n.get('instance'), '\n'.join(all_texts(o)), '\n'.join(all_texts(n))])
+        _sheet(wb, 'Confronto', ['Modifica', 'CPU', 'N°', 'Istanza', 'Prima', 'Dopo'], [10, 12, 7, 40, 70, 70], rows,
+               nota='Differenze rispetto all\'estrazione precedente dello stesso progetto.')
+    wb.save(path)
+    return path
