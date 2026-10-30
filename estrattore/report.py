@@ -14,6 +14,7 @@ from openpyxl.utils import get_column_letter
 CATEGORIES = [
     # (codice, descrizione, gravita', funzione che riconosce l'avviso)
     ('testo_assente', 'Richiamo a un testo assente nell\'elenco', 1, None),
+    ('testo_dismesso', 'Testo segnato con # (non più usato) ma l\'allarme può scattare', 1, None),
     ('collegamento_hmi', 'Nome scritto in una struttura HMI che il blocco non usa', 1,
      lambda w: w.startswith('collegamento HMI')),
     ('sensore_incrociato', 'Nome del sensore incrociato tra le posizioni', 1,
@@ -43,6 +44,9 @@ def checks_of(a):
     out = []
     texts = all_texts(a)
     for t in texts:
+        if re.match(r'\s*#', t or ''):
+            out.append(('testo_dismesso', 1, 'Testo segnato con # (non più usato) ma l\'allarme può scattare: '
+                                             'togliere il richiamo oppure il #'))
         for m in re.finditer(r'\[valore (\d+) non in elenco ([^\]]+)\]', t or ''):
             out.append(('testo_assente', 1, 'Valore %s assente nell\'elenco di testi %s' % (m.group(1), m.group(2))))
         for m in re.finditer(r'<([^>]+)>', t or ''):
@@ -284,7 +288,7 @@ def esporta_excel(path, ris, lingue, verificati=None, confronto=None, progetto='
     rows = []
     for a in sorted(ris.non_generati, key=key):
         tutto = not a.get('activatable', True)
-        motivo = [w for w in a.get('warnings') or [] if 'non attivabile' in w or 'senza sensore' in w]
+        motivo = [w for w in a.get('warnings') or [] if 'non attivabile' in w or 'senza sensore' in w or 'non generabili' in w]
         for t in a.get('variants_excluded') or all_texts(a):
             rows.append([a.get('cpu'), a.get('number'), a.get('instance'), t,
                          'allarme intero' if tutto else 'solo questa variante', '; '.join(motivo)])

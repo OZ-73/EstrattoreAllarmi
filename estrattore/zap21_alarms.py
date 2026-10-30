@@ -7,6 +7,7 @@ Legge direttamente System/PEData.plf dallo ZIP (nessun Openness).
 Perimetro: allarmi di programma; allarmi di sistema esclusi.
 """
 import argparse
+import traceback
 import json
 import bisect
 import os
@@ -1023,6 +1024,8 @@ def _scl_value(chain, level, name, notes=None, depth=0):
 
 
 SIG_NEVER = [False]
+DBVAL = dict(off=False)               # valori iniziali dei DB come costanti: disattivabile (dati impostabili da HMI)
+DEADSET = dict(off=False, hit=False)   # regola del SET mai eseguibile: disattivabile per elencare le varianti escluse
 VERIFIED = {}        # 'cpu|db|istanza' -> {testo avviso: nota}  (avvisi controllati dall'utente)
 
 
@@ -1226,6 +1229,35 @@ def runtime_placeholder(info):
     if 'decimal' in fmt or 'int' in fmt:
         return 'x.' + 'x' * prec if prec and prec > 0 else 'x'
     return '...'
+
+
+def _sd_alts_without_deadset(an, chain, site, sd_fmt):
+    """alternative degli SD_n calcolate senza la regola del SET mai eseguibile (senza condizioni)"""
+    out = {}
+    DEADSET['off'] = True
+    FRAME_CACHE.clear()
+    GLOBAL_FRAMES.clear()
+    fmt0, memo0 = CURRENT.get('sd_fmt'), CURRENT.get('memo')
+    try:
+        for pin, op in an['args'].items():
+            m = re.fullmatch(r'SD_(\d+)', pin)
+            if not m or op['kind'] == 'none':
+                continue
+            CURRENT['sd_fmt'] = sd_fmt.get(int(m.group(1)), '')
+            CURRENT['memo'] = {}
+            ia = interp_operand(op, chain, site)
+            if os.environ.get('ZDEADDBG'):
+                sys.stderr.write('RECOMP %s %s %r\n' % (chain[-1][3:4], pin, ia and [v_ for c_, v_ in ia]))
+            if ia and len(ia) > 1:
+                out[int(m.group(1))] = dict(kind='alts', interp=True, text=op['text'], alts=_uniq(
+                    [dict(kind='const', text=str(v_), value=v_) if not isinstance(v_, Rt)
+                     else dict(kind='runtime', text='%s (runtime)' % op['text']) for c_, v_ in ia]))
+    finally:
+        DEADSET['off'] = False
+        FRAME_CACHE.clear()
+        GLOBAL_FRAMES.clear()
+        CURRENT['sd_fmt'], CURRENT['memo'] = fmt0, memo0
+    return out
 
 
 def expand_variants(sds, limit=24):
@@ -1575,14 +1607,18 @@ def extract(path):
         SAT_WORK[0] = 400000
         CURRENT['not_activatable'] = False
         SIG_NEVER[0] = False
+        DEADSET['hit'] = False
+        CURRENT['extra_warn'] = []
         CURRENT['sig'] = interp_sig(chain, site) if site else True
+        warn.extend(CURRENT['extra_warn'])
         if SIG_NEVER[0]:
             # solo avviso finche' la regola non e' verificata (Ga1900: RegTemp NoCondRaff, ManutenzionePredittiva)
             # regola di Oscar: se mancano i collegamenti (ingresso, sensore, feedback) l'allarme non viene generato;
             # il codice lo esprime con condizioni che senza collegamento non possono diventare vere
             if not os.environ.get('ZNOSIGNEVER'):
                 CURRENT['not_activatable'] = True
-            warn.append('non attivabile: la condizione SIG non puo\' mai diventare vera (collegamenti mancanti)')
+            warn.append('non attivabile: la condizione SIG non puo\' mai diventare vera (collegamenti mancanti '
+                        'o costanti)')
         if an:
             sd_fmt = {}
             for tp_, fl_ in eff.values():
@@ -1732,6 +1768,24 @@ def extract(path):
         text = fill_template(tpl, fields, sds, tlists, base_lc) if tpl is not None else None
         if not (site and sds):
             sds_full = sds
+        if DEADSET['hit'] and an and site and sds:
+            # valori tolti perche' il SET di un bistabile non puo' scattare: si ricalcolano senza la regola per
+            # elencarli tra le varianti non generate
+            try:
+                for k_, op_ in _sd_alts_without_deadset(an, chain, site, sd_fmt).items():
+                    old_ = sds_full.get(k_) or {}
+                    olds_ = ([a_ for a_ in old_['alts']] if old_.get('kind') == 'alts' else [old_])
+                    cv_old = {repr(a_.get('value')) for a_ in olds_ if a_.get('kind') == 'const'}
+                    cv_new = {repr(a_.get('value')) for a_ in op_['alts'] if a_.get('kind') == 'const'}
+                    if cv_new - cv_old:
+                        sds_full = dict(sds_full)
+                        sds_full[k_] = op_
+                        if CURRENT.get('not_activatable') and tpl is not None:
+                            # allarme non generato: testo descrittivo con i valori possibili
+                            text = fill_template(tpl, fields, sds_full, tlists, base_lc)
+            except Exception:
+                if os.environ.get('ZDEADDBG'):
+                    traceback.print_exc()
         combos = expand_variants(sds)
         # varianti escluse (posizione senza sensore, allarme non generabile): elencate a parte, in modo uniforme
         excluded = []
@@ -1743,6 +1797,9 @@ def extract(path):
                 t_ = fill_template(tpl, fields, cb, tlists, base_lc)
                 if t_ not in kept_ and t_ not in excluded:
                     excluded.append(t_)
+        if excluded and DEADSET['hit'] and not CURRENT.get('not_activatable'):
+            warn.append('varianti non generabili: la condizione che le attiva non puo\' mai diventare vera '
+                        '(ingressi non collegati o collegati a costanti)')
         if CURRENT.get('not_activatable') and not os.environ.get('ZKEEPNAVAR'):
             combos = [sds]      # allarme non generato: nessuna variante (come le posizioni senza sensore)
         variants = []
@@ -2212,6 +2269,9 @@ def parse_flgnets(E, groups, heads):
                     continue
                 ent = g.get(int(t[1])) if t[1] is not None else None
                 args[pin] = operand_text(ent)
+            for (o_, p_, u_, pin_), v_ in KOP_CONST_PINS.items():
+                if o_ == owner and p_ == pos and u_ == uid and pin_ not in args:
+                    args[pin_] = dict(kind='const', text='FALSE', value='FALSE', lit='FALSE')
             CALL_POS[id(args)] = (pos, 10 ** 6)     # posizione della chiamata (fine della rete)
             calls.append(dict(owner=owner, lang='KOP', callee=callee['name'] if callee else None,
                               inst_kind=instent['kind'] if instent else None,
@@ -3207,6 +3267,33 @@ _ARITH_GATE = {'Add': 'ADD', 'Sub': 'SUB', 'Mul': 'MUL', 'Div': 'DIV', 'Mod': 'M
                'Move': 'MOVE', 'S_Move': 'MOVE', 'Convert': 'CONVERT', 'Min': 'MIN', 'Max': 'MAX'}
 
 
+KOP_CONST_PINS = {}   # (blocco, rete, uid, ingresso) -> valore costante della logica collegata
+
+
+def _static_bool(f):
+    """valore di una formula KOP che dipende solo da costanti (None se dipende da variabili)"""
+    t = f[0]
+    if t == 'c':
+        return f[1] if isinstance(f[1], bool) else None
+    if t == 'lit':
+        o = f[1]
+        if isinstance(o, tuple) and o and o[0] in ('c', 'lit', 'not', 'and', 'or'):
+            return _static_bool(o)
+        if isinstance(o, tuple) and o[0] == 'op' and isinstance(o[1], dict) and o[1].get('kind') == 'const':
+            v = parse_literal(str(o[1].get('lit', o[1].get('value', o[1].get('text')))))
+            return v if isinstance(v, bool) else None
+        return None
+    if t == 'not':
+        v = _static_bool(f[1])
+        return None if v is None else not v
+    if t in ('and', 'or'):
+        vs = [_static_bool(x) for x in f[1:]]
+        if t == 'and':
+            return False if False in vs else (True if all(v is True for v in vs) else None)
+        return True if True in vs else (False if all(v is False for v in vs) else None)
+    return None
+
+
 def kop_compile(owner, pos, parts, wires, g):
     """istruzioni di una rete KOP/FUP (FlgNet) -> BLOCK_STMTS[owner]"""
     if owner is None or parts is None:
@@ -3324,6 +3411,10 @@ def kop_compile(owner, pos, parts, wires, g):
                 r = power(uid, 'en')
             else:
                 r = ('and', power(uid, 'en'), ('atom', 'aa%d_%d' % (pos, uid)))
+        elif pin == 'eno' and gt == 'Call' and it['name'] and not os.environ.get('ZENOEN') and \
+                it['name'].upper() not in BUILTIN and it['name'].upper() not in ('MOVE', 'CONVERT'):
+            # ENO di un blocco utente: lo decide il blocco (es. RifSym: ENO = ingresso Sym), non e' uguale a EN
+            r = ('and', power(uid, 'en'), ('atom', 'eno%d_%d' % (pos, uid)))
         elif pin == 'eno':
             r = power(uid, 'en')
         elif gt in ('Contact',):
@@ -3397,6 +3488,19 @@ def kop_compile(owner, pos, parts, wires, g):
                 else:
                     stmts.append(dict(key=key, target=tgt, expr=('c', gt == 'SCoil'), guard=pw))
             continue
+        if gt in ('Sr', 'Rs') and not os.environ.get('ZNOSR'):
+            # bistabili: SR = reset prioritario (prima set, poi reset), RS = set prioritario (prima reset, poi set)
+            s_ = inputs.get((uid, 'operand'))
+            if s_ and s_[0] == 'oref':
+                tgt = od(s_[1])
+                ps = next((p for p in ('s', 's1') if (uid, p) in inputs), None)
+                pr = next((p for p in ('r', 'r1') if (uid, p) in inputs), None)
+                st_s = dict(target=tgt, expr=('c', True), guard=power(uid, ps)) if ps else None
+                st_r = dict(target=tgt, expr=('c', False), guard=power(uid, pr)) if pr else None
+                seq = [st_s, st_r] if gt == 'Sr' else [st_r, st_s]
+                for j_, st_ in enumerate(x for x in seq if x):
+                    stmts.append(dict(st_, key=(pos, it['order'] + 0.1 * j_)))
+            continue
         if gt in ('Inc', 'Dec'):
             s_ = inputs.get((uid, 'operand'))
             if s_ and s_[0] == 'oref':
@@ -3408,6 +3512,17 @@ def kop_compile(owner, pos, parts, wires, g):
             continue
         if gt == 'Call' and it['name'] == 'Program_Alarm':
             ALARM_SITES[(pos, it['inst'])] = dict(key=key, sig=val(uid, 'SIG'), owner=owner)
+        if gt == 'Call' and it['name'] and not os.environ.get('ZNOCONSTPIN'):
+            # ingresso collegato a una logica sempre falsa (contatto su costante FALSE, allarme lasciato come
+            # promemoria): l'ingresso vale FALSE come una costante
+            for (u_, p_), s_ in list(inputs.items()):
+                if u_ == uid and s_[0] in ('pin', 'pwr') and p_ not in ('en',):
+                    try:
+                        sv_ = _static_bool(power(uid, p_))
+                    except RecursionError:
+                        sv_ = None
+                    if sv_ is False:
+                        KOP_CONST_PINS[(owner, pos, uid, p_)] = False
         if gt == 'Call' and (it['name'] or '').upper() == 'TON' and it['inst'] and not os.environ.get('ZNOTON'):
             # uscita del temporizzatore letta altrove come variabile (TON_CtrlFeBk.Q): Q solo se IN
             stmts.append(dict(key=key, target=_op_local(it['inst'] + '.Q'), guard=('c', True),
@@ -3678,9 +3793,12 @@ class Frame(object):
                        + [(F_and(F_not(p_), c), x) for c, x in prev])
         else:
             v = self.initial(name, depth)
+            dead_set = False
             for s_ in before:
                 g_ = self.cond(s_['guard'], s_['key'], depth + 1)
                 if g_ is False:
+                    if s_['expr'] == ('c', True):
+                        dead_set = True          # SET di un bistabile la cui condizione non e' mai vera
                     continue
                 nv = self.eval(s_['expr'], s_['key'], depth + 1)
                 if g_ is True:
@@ -3715,8 +3833,20 @@ class Frame(object):
                     tc0 = F_subst(tc, cyc, False, {})
                     if tc0 is False or not F_sat(tc0, 4000):
                         v = [(True, False)]
-            if False:
-                pass
+            if (dead_set and before and len(before) == len(sts) and not os.environ.get('ZNODEADSET')
+                    and not DEADSET['off']
+                    and not any(x is True for _, x in v)
+                    and all(x is False or (isinstance(x, Rt) and x.init and x.label.endswith(':' + name))
+                            for _, x in v)
+                    and (BLOCK_IDENT.get(self.fb, {}).get(name) or (None, None))[1] == 'S'
+                    and self.type_default(name) is False
+                    and not (self.inst and SCL_ASSIGNS_BY_TARGET.get('%s.%s' % (self.inst, name)))):
+                # bistabile il cui SET non puo' mai scattare (es. Segnale collegato a un contatto FALSE, allarme
+                # lasciato come promemoria): la statica resta al valore iniziale FALSE
+                v = [(True, False)]
+                DEADSET['hit'] = True
+                if os.environ.get('ZDEADDBG'):
+                    sys.stderr.write('DEADSET %s %s %s\n' % (self.fb, self.tag, name))
             elif (before and len(before) == len(sts) and os.environ.get('ZSTATICFALSE')
                     and any(x is False for _, x in v)
                     and all(x is False or (isinstance(x, Rt) and x.init and x.label.endswith(':' + name))
@@ -3812,6 +3942,8 @@ class Frame(object):
                 if any(not isinstance(x, Rt) for _, x in v):
                     return v
         root = text.split('.')[0]
+        if DBVAL['off']:
+            return [(True, Rt('g:' + text))]
         if root in DB_DBNAMES:
             v = db_value(text)
             if v is not None:
@@ -4240,6 +4372,28 @@ def interp_sig(chain, site):
     except (RecursionError, _Budget):
         FRAME_CACHE.clear()
         return True
+    if f is False and not os.environ.get('ZDBVALSIG'):
+        # condizione falsa: si controlla che non dipenda solo dai valori iniziali dei DB (ricette, dati impostati
+        # dall'operatore su HMI, es. DBJ.Testa7.C_NumPassate <= 0): in quel caso l'allarme resta
+        DBVAL['off'] = True
+        FRAME_CACHE.clear()
+        GLOBAL_FRAMES.clear()
+        try:
+            BUDGET[0] = 20000
+            fr2 = frames_for_chain(chain)
+            f2 = fr2.cond(('lit', site['sig']) if site['sig'][0] not in ('and', 'or', 'not', 'cmp', 'lit', 'atom')
+                          else site['sig'], site['key'])
+        except (RecursionError, _Budget):
+            f2 = False
+        finally:
+            DBVAL['off'] = False
+            FRAME_CACHE.clear()
+            GLOBAL_FRAMES.clear()
+        if f2 is not False:
+            CURRENT.setdefault('extra_warn', []).append(
+                'condizione SIG falsa solo con i valori iniziali dei DB (dati modificabili, es. da HMI): '
+                'allarme mantenuto')
+            return True
     if f is False:
         SIG_NEVER[0] = True       # SIG mai vero (es. CtrlK con V non collegato: SsPresV resta FALSE)
         return True

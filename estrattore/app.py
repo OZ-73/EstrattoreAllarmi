@@ -18,7 +18,7 @@ except ImportError:          # avvio diretto (python app.py)
     import report
     import zap21_alarms
 
-VERSIONE = "1"
+VERSIONE = '1.0'
 TITOLO = 'Estrattore Allarmi TIA Portal'
 
 
@@ -250,7 +250,7 @@ class App(tk.Tk):
         righe = []
         for a in sorted(r.non_generati, key=key):
             tutto = not a.get('activatable', True)
-            motivo = '; '.join(w for w in a.get('warnings') or [] if 'non attivabile' in w or 'senza sensore' in w)
+            motivo = '; '.join(w for w in a.get('warnings') or [] if 'non attivabile' in w or 'senza sensore' in w or 'non generabili' in w)
             for t in a.get('variants_excluded') or report.all_texts(a):
                 righe.append((a.get('cpu'), a.get('number'), a.get('instance'), t,
                               'allarme intero' if tutto else 'solo questa variante', motivo))
