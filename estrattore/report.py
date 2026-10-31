@@ -22,6 +22,7 @@ CATEGORIES = [
     ('testo_dismesso', 'Testo segnato con # (non più usato) ma l\'allarme può scattare', 1, None),
     ('ingresso_senza_rif', 'Ingresso senza riferimento allo schema nel nome del simbolo', 1, None),
     ('rif_incrociato', 'Stesso riferimento su posizioni diverse dello stesso blocco', 1, None),
+    ('ingresso_non_sorvegliato', 'Sensore collegato ma nessun allarme generato lo sorveglia', 1, None),
     ('testo_duplicato', 'Stesso testo in allarmi di blocchi diversi', 2, None),
     ('ortografia', 'Possibile errore di battitura nel testo', 2, None),
     ('collegamento_hmi', 'Nome scritto in una struttura HMI che il blocco non usa', 1,
@@ -234,8 +235,12 @@ class Risultato(object):
         """[dict(gravita, categoria, cpu, numero, istanza, avviso, verificato, nota)] ordinati per gravita'"""
         verificati = verificati or {}
         out = []
-        for a in self.documentati:
-            for code, grav, testo in checks_of(a) + self._globali().get(id(a), []):
+        glob = self._globali()
+        doc = {id(a) for a in self.documentati}
+        for a in self.alarms:
+            if id(a) not in doc and id(a) not in glob:
+                continue
+            for code, grav, testo in (checks_of(a) if id(a) in doc else []) + glob.get(id(a), []):
                 v = verificati.get(alarm_key(a), {}).get(testo)
                 out.append(dict(gravita=grav, categoria=CAT_BY_CODE[code][1], codice=code, cpu=a.get('cpu'),
                                 numero=a.get('number'), istanza=a.get('instance'), db=a.get('db'),
@@ -260,6 +265,35 @@ class Risultato(object):
                     visti.add((ik, x['ingresso'], x['simbolo']))
                     res.setdefault(id(a), []).append(('ingresso_senza_rif', 1, 'Ingresso %s = "%s": manca il riferimento '
                                                       'allo schema tra parentesi alla fine del nome' % (x['ingresso'], x['simbolo'])))
+        # sensori collegati che nessun allarme generato sorveglia: il riferimento compare solo in allarmi o varianti
+        # esclusi (es. sensore cablato ma bit di presenza a 0 nella configurazione del PosEV). Un ingresso il cui
+        # riferimento non compare in nessun testo (es. K del CtrlK, testi senza riferimento) non si giudica.
+        per_istanza = {}
+        for a in self.alarms:
+            if a.get('called'):
+                per_istanza.setdefault((a.get('cpu'), a.get('db'), istanza_blocco(a)), []).append(a)
+        for lst in per_istanza.values():
+            gen = [t for a in lst if a.get('activatable', True) for t in all_texts(a)]
+            esc = [(a, t) for a in lst for t in ((a.get('variants_excluded') or [])
+                                                 if a.get('activatable', True) or a.get('variants_excluded')
+                                                 else all_texts(a))]
+            visti = set()
+            for a in lst:
+                for x in a.get('ingressi') or []:
+                    r = x.get('riferimento')
+                    if not r or (x['ingresso'], r) in visti:
+                        continue
+                    visti.add((x['ingresso'], r))
+                    rr = set(riferimenti('(%s)' % r)) or {r}
+                    if any(rr <= set(riferimenti(t)) for t in gen):
+                        continue
+                    dove_esc = [b for b, t in esc if rr <= set(riferimenti(t))]
+                    if dove_esc:
+                        b = dove_esc[0]
+                        res.setdefault(id(b), []).append(('ingresso_non_sorvegliato', 1,
+                            'Ingresso %s = "%s" collegato, ma i suoi allarmi sono esclusi (non generabili): '
+                            'verificare la configurazione (es. bit di presenza del sensore) o il collegamento'
+                            % (x['ingresso'], x['simbolo'])))
         # stesso testo in blocchi diversi (copia-incolla senza cambiare nome o riferimento)
         per_testo = {}
         for a in doc:
