@@ -1025,6 +1025,30 @@ def _scl_value(chain, level, name, notes=None, depth=0):
 
 SIG_NEVER = [False]
 DBVAL = dict(off=False)               # valori iniziali dei DB come costanti: disattivabile (dati impostabili da HMI)
+def DBVAL_VARIABLE(root, v):
+    """Valore iniziale di un DB da non considerare fisso nel controllo della condizione SIG.
+    Regola di Oscar: i dati di configurazione (tipi, presenze, riferimenti, vasche, prodotti) sono statici; i
+    valori impostati (limiti, quote, numero passate...) possono cambiare e i controlli su di essi generano allarmi.
+    Si considerano impostazioni i valori numerici; bit e stringhe restano configurazione."""
+    if os.environ.get('ZDBVALALL'):
+        return True
+    return isinstance(v, (int, float)) and not isinstance(v, bool)
+
+
+# blocchi attuatori e di gestione (regola di Oscar): solo per questi un collegamento mancante (sensore, feedback,
+# ingresso) rende l'allarme o la variante non generabile; i dati macchina sono statici. Negli altri blocchi l'allarme
+# e' sempre generabile, tranne quando il segnale e' collegato a una costante FALSE scritta nella rete (promemoria).
+ACTUATOR_RE = re.compile(r'(?i)^(PosEV|CtrlK|AccMot|AccInverter|EVM|MC_|RegTemp|Raddr|Dosatric|Coperchi|Moviment|MovT_|'
+                         r'GalvMov|Ultrasuon|Livell|Pomp|Carro|Trasf|ModuloTrasf|Rotobar|Scrubber|Chiller|Analog|'
+                         r'Strument|Inverter|Pesatura|CicloJB|Servizi|GestioneCiclo)')
+
+
+def is_actuator(fb):
+    if os.environ.get('ZALLACT'):
+        return True
+    return bool(ACTUATOR_RE.match((fb or '').split('.')[-1].strip()))
+
+
 DEADSET = dict(off=False, hit=False)   # regola del SET mai eseguibile: disattivabile per elencare le varianti escluse
 VERIFIED = {}        # 'cpu|db|istanza' -> {testo avviso: nota}  (avvisi controllati dall'utente)
 
@@ -1609,16 +1633,22 @@ def extract(path):
         SIG_NEVER[0] = False
         DEADSET['hit'] = False
         CURRENT['extra_warn'] = []
+        # promemoria: un ingresso della chiamata del blocco collegato a una logica sempre FALSE
+        CURRENT['constpin'] = bool(chain and len(chain[-1]) > 1 and isinstance(chain[-1][1], dict) and any(
+            isinstance(v_, dict) and v_.get('constpin') for v_ in chain[-1][1].values()))
         CURRENT['sig'] = interp_sig(chain, site) if site else True
+        act_ = is_actuator(cur)
         warn.extend(CURRENT['extra_warn'])
         if SIG_NEVER[0]:
             # solo avviso finche' la regola non e' verificata (Ga1900: RegTemp NoCondRaff, ManutenzionePredittiva)
             # regola di Oscar: se mancano i collegamenti (ingresso, sensore, feedback) l'allarme non viene generato;
             # il codice lo esprime con condizioni che senza collegamento non possono diventare vere
-            if not os.environ.get('ZNOSIGNEVER'):
-                CURRENT['not_activatable'] = True
-            warn.append('non attivabile: la condizione SIG non puo\' mai diventare vera (collegamenti mancanti '
-                        'o costanti)')
+            if act_ or CURRENT.get('constpin'):
+                if not os.environ.get('ZNOSIGNEVER'):
+                    CURRENT['not_activatable'] = True
+                warn.append('non attivabile: segnale collegato a una costante FALSE (promemoria)'
+                            if CURRENT.get('constpin') and not act_ else
+                            'non attivabile: la condizione SIG non puo\' mai diventare vera (collegamenti mancanti)')
         if an:
             sd_fmt = {}
             for tp_, fl_ in eff.values():
@@ -1797,6 +1827,11 @@ def extract(path):
                 t_ = fill_template(tpl, fields, cb, tlists, base_lc)
                 if t_ not in kept_ and t_ not in excluded:
                     excluded.append(t_)
+        if excluded and DEADSET['hit'] and not CURRENT.get('not_activatable') and not act_ \
+                and not CURRENT.get('constpin'):
+            # blocco non attuatore: le varianti restano tutte (allarme sempre generabile)
+            combos = expand_variants(sds_full)
+            excluded = []
         if excluded and DEADSET['hit'] and not CURRENT.get('not_activatable'):
             warn.append('varianti non generabili: la condizione che le attiva non puo\' mai diventare vera '
                         '(ingressi non collegati o collegati a costanti)')
@@ -2271,7 +2306,7 @@ def parse_flgnets(E, groups, heads):
                 args[pin] = operand_text(ent)
             for (o_, p_, u_, pin_), v_ in KOP_CONST_PINS.items():
                 if o_ == owner and p_ == pos and u_ == uid and pin_ not in args:
-                    args[pin_] = dict(kind='const', text='FALSE', value='FALSE', lit='FALSE')
+                    args[pin_] = dict(kind='const', text='FALSE', value='FALSE', lit='FALSE', constpin=True)
             CALL_POS[id(args)] = (pos, 10 ** 6)     # posizione della chiamata (fine della rete)
             calls.append(dict(owner=owner, lang='KOP', callee=callee['name'] if callee else None,
                               inst_kind=instent['kind'] if instent else None,
@@ -3942,11 +3977,12 @@ class Frame(object):
                 if any(not isinstance(x, Rt) for _, x in v):
                     return v
         root = text.split('.')[0]
-        if DBVAL['off']:
-            return [(True, Rt('g:' + text))]
         if root in DB_DBNAMES:
             v = db_value(text)
             if v is not None:
+                if DBVAL['off'] and DBVAL_VARIABLE(root, v):
+                    DBVAL.setdefault('roots', set()).add(text)
+                    return [(True, Rt('g:' + text))]
                 return [(True, v)]
             if not ws:
                 # variabile di DB che nessun blocco scrive: resta al valore iniziale
@@ -3966,6 +4002,8 @@ class Frame(object):
             kd = a.get('kind')
             sfx = '' if exact else rest
             if kd == 'const':
+                if a.get('constpin'):
+                    CURRENT['constpin'] = True       # ingresso collegato a logica sempre FALSE (promemoria)
                 v = parse_literal(str(a.get('lit', a.get('value'))))
                 return [(True, v)] if not sfx else [(True, Rt(self.tag + ':' + name))]
             if kd == 'local' and self.parent is not None:
@@ -4372,10 +4410,11 @@ def interp_sig(chain, site):
     except (RecursionError, _Budget):
         FRAME_CACHE.clear()
         return True
-    if f is False and not os.environ.get('ZDBVALSIG'):
+    if f is False and os.environ.get('ZDBVALSIG'):
         # condizione falsa: si controlla che non dipenda solo dai valori iniziali dei DB (ricette, dati impostati
         # dall'operatore su HMI, es. DBJ.Testa7.C_NumPassate <= 0): in quel caso l'allarme resta
         DBVAL['off'] = True
+        DBVAL['roots'] = set()
         FRAME_CACHE.clear()
         GLOBAL_FRAMES.clear()
         try:
@@ -4389,6 +4428,9 @@ def interp_sig(chain, site):
             DBVAL['off'] = False
             FRAME_CACHE.clear()
             GLOBAL_FRAMES.clear()
+        if os.environ.get('ZDBVALDBG'):
+            sys.stderr.write('DBVAL %s %s -> %r roots=%s\n' % (chain[-1][3:4], site.get('sig'), f2 is not False, sorted(DBVAL.get('roots', ()))))
+        DBVAL['roots'] = set()
         if f2 is not False:
             CURRENT.setdefault('extra_warn', []).append(
                 'condizione SIG falsa solo con i valori iniziali dei DB (dati modificabili, es. da HMI): '
