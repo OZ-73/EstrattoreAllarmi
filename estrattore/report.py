@@ -119,8 +119,9 @@ _PAROLA = re.compile(r'[A-Za-zÀ-ÿ]{5,}')
 
 def controllo_ortografico(allarmi, accettate=()):
     """[(allarme, testo dell'avviso)]: una segnalazione per parola sospetta e lingua.
-    Una parola e' sospetta se non e' nei dizionari, compare poco e somiglia (1-2 lettere, stessa iniziale, non solo
-    la desinenza) a una parola molto piu' frequente negli stessi testi: es. Temperarure / Temperature."""
+    Una parola e' sospetta se non e' nei dizionari e somiglia (1-2 lettere, stessa iniziale, non solo la desinenza) a
+    una parola piu' frequente negli stessi testi: almeno 1,5 volte se quella e' nel dizionario (Poseriore /
+    Posteriore), almeno 3 volte se e' anch'essa un termine tecnico (Temperarure / Temperature)."""
     conta, primo = {}, {}
     for a in allarmi:
         vs = a.get('variants') or [dict(texts_by_language=a.get('texts_by_language') or {}, text=a.get('text'))]
@@ -147,7 +148,11 @@ def controllo_ortografico(allarmi, accettate=()):
                 continue
             best = None
             for v, m in cnt.items():
-                if v == w or v[0] != w[0] or m < max(3 * n, 2) or abs(len(v) - len(w)) > 2:
+                if v == w or v[0] != w[0] or m <= n or abs(len(v) - len(w)) > 2:
+                    continue
+                # la parola frequente e' nel dizionario (parola vera): basta che compaia piu' spesso (1,5 volte),
+                # altrimenti (due termini tecnici) serve una netta prevalenza (3 volte)
+                if m < max((1.5 if any(v in d for d in diz) else 3) * n, 2):
                     continue
                 cp = len(os.path.commonprefix([v, w]))
                 if cp >= min(len(v), len(w)) - 2:
