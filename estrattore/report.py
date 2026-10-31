@@ -35,6 +35,26 @@ CAT_BY_CODE = {c[0]: c for c in CATEGORIES}
 GRAVITA = {1: 'Errore probabile', 2: 'Da verificare', 3: 'Informativo'}
 
 
+def dove(a):
+    """percorso per trovare l'istanza nel programma: blocco, rete, istanza chiamata (dal livello piu' alto)"""
+    out = []
+    for el in a.get('location') or []:
+        b = el.get('blocco') or ''
+        r = (' rete %s' % el['rete']) if el.get('rete') else ''
+        if el.get('tipo') == 'Program_Alarm':
+            out.append('%s%s' % (b, r))
+        else:
+            out.append('%s%s: %s' % (b, r, el.get('istanza') or ''))
+    return '  \u203a  '.join(out)
+
+
+MOTIVI = ('non attivabile', 'senza sensore', 'non generabili', 'bypassato', 'segnaposto')
+
+
+def motivo_esclusione(a):
+    return '; '.join(w for w in a.get('warnings') or [] if any(m in w for m in MOTIVI))
+
+
 def alarm_key(a):
     return '%s|%s|%s' % (a.get('cpu'), a.get('db'), a.get('instance'))
 
@@ -109,7 +129,7 @@ class Risultato(object):
                 out.append(dict(gravita=grav, categoria=CAT_BY_CODE[code][1], codice=code, cpu=a.get('cpu'),
                                 numero=a.get('number'), istanza=a.get('instance'), db=a.get('db'),
                                 avviso=testo, verificato=bool(v), nota=(v or {}).get('nota') or '',
-                                chiave=alarm_key(a)))
+                                chiave=alarm_key(a), dove=dove(a)))
         out.sort(key=lambda c: (c['verificato'], c['gravita'], c['cpu'] or '', c['numero'] or 0))
         return out
 
@@ -265,16 +285,17 @@ def esporta_excel(path, ris, lingue, verificati=None, confronto=None, progetto='
             rows.append([a.get('cpu'), a.get('number'), a.get('class_name'),
                          'sì' if a.get('ack') else ('no' if a.get('ack') is not None else '')]
                         + [tl.get(l) if tl.get(l) is not None else ('' if l in tl else (v.get('text') if l == a.get('base_language') else ''))
-                           for l in lingue] + [a.get('instance')])
-    _sheet(wb, 'Allarmi', ['CPU', 'N°', 'Classe', 'Conferma'] + ['Testo %s' % l for l in lingue] + ['Istanza (riferimento)'],
-           [12, 7, 18, 9] + [70] * len(lingue) + [40], rows,
+                           for l in lingue] + [a.get('instance'), dove(a)])
+    _sheet(wb, 'Allarmi', ['CPU', 'N°', 'Classe', 'Conferma'] + ['Testo %s' % l for l in lingue]
+           + ['Istanza (riferimento)', 'Dove (blocco, rete, istanza)'],
+           [12, 7, 18, 9] + [70] * len(lingue) + [40, 70], rows,
            nota='Una riga per ogni messaggio (le varianti ON/OFF di uno stesso allarme hanno lo stesso numero).')
 
     ctr = ris.controlli(verificati)
-    _sheet(wb, 'Controlli', ['Gravità', 'Categoria', 'CPU', 'N°', 'Istanza', 'Avviso', 'Verificato', 'Nota'],
-           [16, 34, 12, 7, 40, 90, 10, 40],
+    _sheet(wb, 'Controlli', ['Gravità', 'Categoria', 'CPU', 'N°', 'Istanza', 'Avviso', 'Verificato', 'Nota', 'Dove'],
+           [16, 34, 12, 7, 40, 90, 10, 40, 70],
            [[GRAVITA[c['gravita']], c['categoria'], c['cpu'], c['numero'], c['istanza'], c['avviso'],
-             'sì' if c['verificato'] else '', c['nota']] for c in ctr],
+             'sì' if c['verificato'] else '', c['nota'], c['dove']] for c in ctr],
            fills=[OK_FILL if c['verificato'] else GRAV_FILL[c['gravita']] for c in ctr])
 
     tr = ris.traduzioni()
@@ -289,11 +310,11 @@ def esporta_excel(path, ris, lingue, verificati=None, confronto=None, progetto='
     rows = []
     for a in sorted(ris.non_generati, key=key):
         tutto = not a.get('activatable', True)
-        motivo = [w for w in a.get('warnings') or [] if 'non attivabile' in w or 'senza sensore' in w or 'non generabili' in w or 'bypassato' in w]
         for t in a.get('variants_excluded') or all_texts(a):
             rows.append([a.get('cpu'), a.get('number'), a.get('instance'), t,
-                         'allarme intero' if tutto else 'solo questa variante', '; '.join(motivo)])
-    _sheet(wb, 'Non generati', ['CPU', 'N°', 'Istanza', 'Testo', 'Esclusione', 'Motivo'], [12, 7, 40, 80, 18, 60], rows,
+                         'allarme intero' if tutto else 'solo questa variante', motivo_esclusione(a), dove(a)])
+    _sheet(wb, 'Non generati', ['CPU', 'N°', 'Istanza', 'Testo', 'Esclusione', 'Motivo', 'Dove'],
+           [12, 7, 40, 80, 18, 60, 70], rows,
            nota='Allarmi o varianti che il codice non può far scattare (sensore, feedback o ingresso non collegato): esclusi dall\'elenco.')
 
     _sheet(wb, 'Riserve', ['CPU', 'N°', 'Istanza', 'Testo'], [12, 7, 50, 90],

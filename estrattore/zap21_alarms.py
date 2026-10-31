@@ -772,7 +772,29 @@ def parse_plc_names(E, cont_ids):
                         nm = x.group(2).decode()
                         cnt[nm] = cnt.get(nm, 0) + 1
             if cnt:
-                names[cid] = max(cnt, key=lambda k_: cnt[k_])
+                # il nome del PLC compare anche ripetuto (<len>PLC_Carro01<len>PLC_Carro01) nel record del dispositivo;
+                # le cartelle (es. 'Subfolder.CPU Remota') no: si preferiscono i nomi ripetuti
+                def _rip(nm):
+                    b_ = nm.encode()
+                    lp = bytes([len(b_) + 1]) + b_
+                    return E.count(lp + lp)
+                rip = {nm: _rip(nm) for nm in cnt}
+                names[cid] = max(cnt, key=lambda k_: (rip[k_] > 0, cnt[k_]))
+                if rip[names[cid]] > 0:
+                    continue
+            # nome del dispositivo ripetuto due volte subito dopo il riferimento al contenitore
+            # ('1c 10 10 00 <id> ... <len>PLC_Carro01<len>PLC_Carro01', es. SLB2500 senza allarmi di sistema)
+            rep2 = re.compile(rb'([\x02-\x40])([A-Za-z][\x20-\x7e]{0,62}?)\1\2', re.S)
+            c2 = {}
+            for k, m in enumerate(re.finditer(pat, E)):
+                if k > 20000:
+                    break
+                for x in rep2.finditer(E[m.end():m.end() + 80]):
+                    if len(x.group(2)) == x.group(1)[0] - 1:
+                        nm = x.group(2).decode()
+                        c2[nm] = c2.get(nm, 0) + 1
+            if c2:
+                names[cid] = max(c2, key=lambda k_: c2[k_])
     return names
 
 
@@ -1040,7 +1062,8 @@ DEFAULT_RULES = dict(
     blocchi=[
         dict(nome=['PosEV*'], ruolo='attuatore', dati_config_escludono=True,
              nota='Config = presenza dei sensori di posizione'),
-        dict(nome=['CtrlK*', 'AccMot*', 'AccInverter*', 'EVM*', 'MC_*'], ruolo='attuatore'),
+        dict(nome=['CtrlK*'], ruolo='attuatore', richiede_uno_di=['V', 'K']),
+        dict(nome=['AccMot*', 'AccInverter*', 'EVM*', 'MC_*'], ruolo='attuatore'),
         dict(nome=['RegTemp*', 'Raddr*', 'Dosatric*', 'Coperchi*', 'Moviment*', 'MovT_*', 'GalvMov*', 'Ultrasuon*',
                    'Livell*', 'Pomp*', 'Carro*', 'Trasf*', 'ModuloTrasf*', 'Rotobar*', 'Scrubber*', 'Chiller*',
                    'Analog*', 'Strument*', 'Inverter*', 'Pesatura*'], ruolo='attuatore',
@@ -1081,6 +1104,20 @@ def rule_for(fb):
     return None
 
 
+def rule_field(fb, key):
+    """campo di una regola: dalla prima voce che corrisponde al blocco e lo definisce (un file aziendale creato da
+    una versione precedente non conosce i campi nuovi: valgono quelli predefiniti)"""
+    import fnmatch
+    nm = (fb or '').split('.')[-1].strip().lower()
+    for r in RULES['blocchi']:
+        pats = r.get('nome') or []
+        if isinstance(pats, str):
+            pats = [pats]
+        if key in r and any(fnmatch.fnmatchcase(nm, str(p_).lower()) for p_ in pats):
+            return r[key]
+    return None
+
+
 def is_actuator(fb):
     if os.environ.get('ZALLACT'):
         return True
@@ -1088,7 +1125,9 @@ def is_actuator(fb):
     return bool(r and r.get('ruolo') in ('attuatore', 'gestione'))
 
 
-DEADSET = dict(off=False, hit=False)   # regola del SET mai eseguibile: disattivabile per elencare le varianti escluse
+DEADSET = dict(off=False, hit=False)
+LATCH = dict(on=False)     # autoritenute che senza il ciclo precedente non diventano mai vere: solo per SIG
+   # regola del SET mai eseguibile: disattivabile per elencare le varianti escluse
 VERIFIED = {}        # 'cpu|db|istanza' -> {testo avviso: nota}  (avvisi controllati dall'utente)
 
 
@@ -1294,6 +1333,29 @@ def runtime_placeholder(info):
     return '...'
 
 
+def _net_number(owner, pos):
+    ps = sorted(NETWORKS.get(owner) or ())
+    return (ps.index(pos) + 1) if pos in ps else None, len(ps)
+
+
+def _location(chain, cur, an):
+    """percorso nel programma per trovare l'istanza: [dict(blocco, rete, istanza)] dal livello piu' alto"""
+    out = []
+    try:
+        for el in chain or []:
+            if len(el) > 3 and el[2] and el[1]:
+                pos = CALL_NET.get(id(el[1]))
+                n, tot = _net_number(el[2], pos) if pos is not None else (None, 0)
+                out.append(dict(blocco=el[2], rete=n if tot > 1 else None, istanza=el[3] or el[0], tipo=el[0]))
+        if an and an.get('pos') is not None and cur:
+            n, tot = _net_number(an.get('owner') or cur, an['pos'])
+            out.append(dict(blocco=an.get('owner') or cur, rete=n if tot > 1 else None,
+                            istanza=an.get('inst') or 'Program_Alarm', tipo='Program_Alarm'))
+    except Exception:
+        pass
+    return out
+
+
 def _sd_alts_without_deadset(an, chain, site, sd_fmt):
     """alternative degli SD_n calcolate senza la regola del SET mai eseguibile (senza condizioni)"""
     out = {}
@@ -1374,6 +1436,8 @@ def lang_name(lc):
 
 def extract(path):
     QUESTIONS.clear()
+    NETWORKS.clear()
+    CALL_NET.clear()
     d = load_plf(path)
     E = expand(d)
     inst = parse_instances(E)
@@ -1682,7 +1746,14 @@ def extract(path):
         CURRENT['constpin'] = CURRENT['constpin'] or bypass_
         # i dati dei DB non tolgono l'allarme, salvo i bit di configurazione dei PosEV (= presenza dei sensori)
         rule_ = rule_for(cur)
-        CURRENT['dbval_fallback'] = not (rule_ or {}).get('dati_config_escludono')
+        CURRENT['dbval_fallback'] = not rule_field(cur, 'dati_config_escludono')
+        CURRENT['latch_check'] = is_actuator(cur)
+        CURRENT['latch_used'] = False
+        # blocco usato come segnaposto: nessuno degli ingressi richiesti collegato (es. CtrlK senza V ne' K)
+        req_ = rule_field(cur, 'richiede_uno_di') or []
+        segnaposto_ = bool(req_ and chain and len(chain[-1]) > 1 and isinstance(chain[-1][1], dict)
+                           and not any((chain[-1][1].get(p_) or {}).get('kind') not in (None, 'none', 'Address')
+                                       for p_ in req_))
         if RULES['generali'].get('false_su_EN') == 'ignora':
             bypass_ = False
         if RULES['generali'].get('false_su_segnale') == 'ignora' and not bypass_:
@@ -1692,6 +1763,10 @@ def extract(path):
         if bypass_ and not os.environ.get('ZNOSIGNEVER'):
             SIG_NEVER[0] = True
             warn.append('blocco bypassato: chiamata abilitata da una costante FALSE (promemoria)')
+        elif segnaposto_ and not os.environ.get('ZNOSIGNEVER'):
+            SIG_NEVER[0] = True
+            bypass_ = True       # (stesso trattamento: nessun altro motivo da aggiungere)
+            warn.append('blocco segnaposto: nessuno degli ingressi %s collegato' % ', '.join(req_))
         warn.extend(CURRENT['extra_warn'])
         if SIG_NEVER[0]:
             # solo avviso finche' la regola non e' verificata (Ga1900: RegTemp NoCondRaff, ManutenzionePredittiva)
@@ -1947,7 +2022,7 @@ def extract(path):
             ack=ack, priority=prio, base_language=lang_name(base_lc) if base_lc else None,
             text_template=tpl, text=text, variants=variants, override=bool(over),
             values={str(k): v['text'] for k, v in sorted(sds.items())},
-            texts_by_language=by_lang, warnings=warn))
+            texts_by_language=by_lang, warnings=warn, location=_location(chain, cur, an)))
     out.sort(key=lambda x: (x['cpu'] or '', x['number'] is None, x['number']))
     domande = sorted(QUESTIONS.values(), key=lambda q: q['blocco'].lower())
     return dict(domande=domande, perimetro='allarmi di programma; esclusi allarmi di sistema, degli oggetti tecnologici e automatici S7-GRAPH',
@@ -2328,6 +2403,8 @@ def parse_flgnets(E, groups, heads):
             if prv and (nxt is None or nxt == prv):
                 items[k_] = (it[0], prv,) + it[2:]
     for (pos, owner, gi_, parts, wires, byuid, g, nid) in items:
+        if owner:
+            NETWORKS.setdefault(owner, set()).add(pos)
         try:
             kop_compile(owner, pos, parts, wires, g)
         except Exception as ex_:          # una rete non interpretabile non deve fermare l'estrazione
@@ -2383,6 +2460,7 @@ def parse_flgnets(E, groups, heads):
                 if o_ == owner and p_ == pos and u_ == uid and pin_ not in args:
                     args[pin_] = dict(kind='const', text='FALSE', value='FALSE', lit='FALSE', constpin=True)
             CALL_POS[id(args)] = (pos, 10 ** 6)     # posizione della chiamata (fine della rete)
+            CALL_NET[id(args)] = pos
             calls.append(dict(owner=owner, lang='KOP', callee=callee['name'] if callee else None,
                               inst_kind=instent['kind'] if instent else None,
                               inst=(instent['name'] if instent and instent['kind'] != 'MultInstAccess'
@@ -2644,6 +2722,8 @@ def parse_scl(E, groups, heads):
             continue
         pos = m.start()
         owner = doc_owner(E, pos, heads)
+        if owner:
+            NETWORKS.setdefault(owner, set()).add(pos)
         syms = {}
         for s in (root.find('Symbols') if root.find('Symbols') is not None else []):
             syms[s.get('SymID')] = s
@@ -2723,6 +2803,7 @@ def parse_scl(E, groups, heads):
                               inst_kind=ient['kind'] if ient else None,
                               inst=(ient['name'] if ient and ient['kind'] != 'MultInstAccess' else odn),
                               args=args, pos=pos))
+            CALL_NET[id(args)] = pos
     return calls
 
 
@@ -3930,7 +4011,7 @@ class Frame(object):
                     v = fs
             # autoritenuta (bobina con il proprio contatto, es. AL.KVOff := set OR (AL.KVOff AND NOT reset)):
             # se senza il contributo del ciclo precedente non puo' mai diventare TRUE, resta al valore iniziale FALSE
-            if before and os.environ.get('ZLATCH') and any(x is True for _, x in v) \
+            if before and (os.environ.get('ZLATCH') or LATCH['on']) and any(x is True for _, x in v) \
                     and self.type_default(name) is False:
                 cyc = 'ciclo:' + self.tag + ':' + name
                 tc = False
@@ -4406,6 +4487,8 @@ class Frame(object):
 
 
 FRAME_CACHE = {}
+NETWORKS = {}          # blocco -> posizioni delle sue reti (KOP/FUP e SCL): numero della rete = ordine
+CALL_NET = {}          # id(argomenti di una chiamata) -> posizione della rete che la contiene
 CALL_POS = {}          # id(argomenti di una chiamata KOP) -> chiave della rete: i parametri si leggono li'
 GLOBAL_FRAMES = {}
 INST_INDEX = {}
@@ -4485,7 +4568,29 @@ def interp_sig(chain, site):
     except (RecursionError, _Budget):
         FRAME_CACHE.clear()
         return True
+    if (f is not False and f is not True and CURRENT.get('latch_check') and not os.environ.get('ZNOLATCHSIG')
+            and 'ciclo:' in repr(f)):
+        # condizione che dipende dal proprio valore nel ciclo precedente (autoritenuta, es. CtrlK AL.KVOff con K non
+        # collegato): se il SET non puo' mai scattare resta FALSE. Si valuta a parte per non toccare i testi.
+        LATCH['on'] = True
+        FRAME_CACHE.clear()
+        GLOBAL_FRAMES.clear()
+        try:
+            BUDGET[0] = 20000
+            fr2 = frames_for_chain(chain)
+            f3 = fr2.cond(('lit', site['sig']) if site['sig'][0] not in ('and', 'or', 'not', 'cmp', 'lit', 'atom')
+                          else site['sig'], site['key'])
+        except (RecursionError, _Budget):
+            f3 = f
+        finally:
+            LATCH['on'] = False
+            FRAME_CACHE.clear()
+            GLOBAL_FRAMES.clear()
+        if f3 is False:
+            f = False
+            CURRENT['latch_used'] = True
     if f is False and CURRENT.get('dbval_fallback') and not os.environ.get('ZNODBVALSIG'):
+        LATCH['on'] = bool(CURRENT.get('latch_used'))
         # condizione falsa: si controlla che non dipenda solo dai valori iniziali dei DB (ricette, dati impostati
         # dall'operatore su HMI, es. DBJ.Testa7.C_NumPassate <= 0): in quel caso l'allarme resta
         DBVAL['off'] = True
@@ -4501,6 +4606,7 @@ def interp_sig(chain, site):
             f2 = False
         finally:
             DBVAL['off'] = False
+            LATCH['on'] = False
             FRAME_CACHE.clear()
             GLOBAL_FRAMES.clear()
         if os.environ.get('ZDBVALDBG'):

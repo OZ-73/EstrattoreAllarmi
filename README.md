@@ -33,6 +33,9 @@ Accanto all'exe c'è `regole_aziendali.yaml` (creato al primo avvio): dice per o
 I blocchi che nessuna regola copre e per cui il ruolo cambierebbe il risultato finiscono nella scheda **Domande**:
 la risposta viene scritta nel file aziendale o in quello del progetto.
 
+La colonna **Dove** indica il percorso per trovare l'istanza in TIA: blocco chiamante, numero di rete,
+istanza richiamata, fino alla rete del Program_Alarm. La ricerca della scheda Allarmi cerca anche lì.
+
 Ordinamento: clic sul titolo di una colonna; sulla colonna Classe i clic successivi passano tra A→Z, Z→A,
 priorità alta prima, priorità bassa prima.
 

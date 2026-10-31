@@ -172,7 +172,7 @@ class App(tk.Tk):
         self.lbl_n.pack(side='right')
         nat = lambda r, x: _naturale(r[2])
         prio = lambda r, x: (x.get('prio') or 0, _naturale(r[2]))
-        self.t_all = Tabella(f, ('CPU', 'N°', 'Classe', 'Testo', 'Istanza'), (90, 55, 190, 600, 260),
+        self.t_all = Tabella(f, ('CPU', 'N°', 'Classe', 'Testo', 'Istanza', 'Dove'), (90, 55, 190, 560, 240, 420),
                              ordini={'Classe': [('A\u2192Z', nat, False), ('Z\u2192A', nat, True),
                                                 ('priorità alta prima', prio, True),
                                                 ('priorità bassa prima', prio, False)]})
@@ -195,8 +195,8 @@ class App(tk.Tk):
         self.lbl_ctr = ttk.Label(bar, text='')
         self.lbl_ctr.pack(side='right')
         gr = lambda r, x: x.get('grav') or 9
-        self.t_ctr = Tabella(f, ('Gravità', 'Categoria', 'CPU', 'N°', 'Istanza', 'Avviso', 'Verificato', 'Nota'),
-                             (110, 220, 80, 50, 200, 520, 70, 200), selectmode='extended',
+        self.t_ctr = Tabella(f, ('Gravità', 'Categoria', 'CPU', 'N°', 'Istanza', 'Avviso', 'Verificato', 'Nota', 'Dove'),
+                             (110, 220, 80, 50, 200, 520, 70, 200, 420), selectmode='extended',
                              ordini={'Gravità': [('più gravi prima', gr, False), ('meno gravi prima', gr, True)]})
         self.t_ctr.tv.tag_configure('g1', background='#F8CBAD')
         self.t_ctr.tv.tag_configure('g2', background='#FFE699')
@@ -233,8 +233,8 @@ class App(tk.Tk):
 
         self.t_tr = self._scheda('Traduzioni mancanti', ('Lingua', 'CPU', 'N°', 'Istanza', 'Testo (lingua base)'),
                                  (70, 90, 55, 260, 700))
-        self.t_ng = self._scheda('Non generati', ('CPU', 'N°', 'Istanza', 'Testo', 'Esclusione', 'Motivo'),
-                                 (90, 55, 240, 480, 130, 380))
+        self.t_ng = self._scheda('Non generati', ('CPU', 'N°', 'Istanza', 'Testo', 'Esclusione', 'Motivo', 'Dove'),
+                                 (90, 55, 240, 440, 130, 330, 420))
         self.t_ris = self._scheda('Riserve', ('CPU', 'N°', 'Istanza', 'Testo'), (90, 55, 300, 750))
         self.t_cf = self._scheda('Confronto', ('Modifica', 'CPU', 'N°', 'Istanza', 'Prima', 'Dopo'),
                                  (80, 90, 55, 240, 420, 420))
@@ -354,11 +354,10 @@ class App(tk.Tk):
         righe = []
         for a in sorted(r.non_generati, key=key):
             tutto = not a.get('activatable', True)
-            motivo = '; '.join(w for w in a.get('warnings') or [] if 'non attivabile' in w or 'senza sensore' in w or 'non generabili' in w
-                              or 'bypassato' in w)
+            motivo = report.motivo_esclusione(a)
             for t in a.get('variants_excluded') or report.all_texts(a):
                 righe.append((a.get('cpu'), a.get('number'), a.get('instance'), t,
-                              'allarme intero' if tutto else 'solo questa variante', motivo))
+                              'allarme intero' if tutto else 'solo questa variante', motivo, report.dove(a)))
         self.t_ng.riempi(righe)
         self.t_ris.riempi([(a.get('cpu'), a.get('number'), a.get('instance'), report.all_texts(a)[0])
                            for a in sorted(r.riserve, key=key)])
@@ -392,7 +391,7 @@ class App(tk.Tk):
             if self.classe.get() not in ('Tutte', a.get('class_name')):
                 continue
             for t in report.all_texts(a):
-                riga = (a.get('cpu'), a.get('number'), a.get('class_name'), t, a.get('instance'))
+                riga = (a.get('cpu'), a.get('number'), a.get('class_name'), t, a.get('instance'), report.dove(a))
                 if q and q not in ' '.join(str(x) for x in riga).lower():
                     continue
                 righe.append(riga)
@@ -405,7 +404,7 @@ class App(tk.Tk):
             return
         self.ctr = [c for c in self.ris.controlli(self.verificati) if self.mostra_ver.get() or not c['verificato']]
         self.t_ctr.riempi([(report.GRAVITA[c['gravita']], c['categoria'], c['cpu'], c['numero'], c['istanza'],
-                            c['avviso'], 'sì' if c['verificato'] else '', c['nota']) for c in self.ctr],
+                            c['avviso'], 'sì' if c['verificato'] else '', c['nota'], c['dove']) for c in self.ctr],
                           tags=['ok' if c['verificato'] else 'g%d' % c['gravita'] for c in self.ctr],
                           extra=[dict(grav=c['gravita']) for c in self.ctr])
         tutti = self.ris.controlli(self.verificati)

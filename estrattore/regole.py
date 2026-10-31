@@ -14,7 +14,7 @@ import yaml
 
 NOME_AZIENDALE = 'regole_aziendali.yaml'
 RUOLI = ('attuatore', 'gestione', 'generico')
-CAMPI_BLOCCO = {'nome', 'ruolo', 'dati_config_escludono', 'nota', 'chi', 'data', 'origine'}
+CAMPI_BLOCCO = {'nome', 'ruolo', 'dati_config_escludono', 'richiede_uno_di', 'nota', 'chi', 'data', 'origine'}
 GENERALI = {
     'false_su_segnale': ('promemoria', 'ignora'),
     'false_su_EN': ('blocco_bypassato', 'ignora'),
@@ -32,6 +32,8 @@ INTESTAZIONE = """\
 #          generico   -> allarme sempre generabile
 #   dati_config_escludono: true -> i dati di configurazione del DB tolgono l'allarme
 #                        (PosEV: i bit di Config dicono se il sensore c'e')
+#   richiede_uno_di: [V, K] -> se nessuno di questi ingressi e' collegato il blocco e' un segnaposto:
+#                        nessun allarme (es. CtrlK)
 #   nota, chi, data: liberi, servono a ricordare perche' esiste la regola
 #
 # La prima voce che corrisponde vince; il file del progetto viene letto prima di questo.
@@ -46,7 +48,9 @@ PREDEFINITE = dict(
     blocchi=[
         dict(nome=['PosEV*'], ruolo='attuatore', dati_config_escludono=True,
              nota='Config = presenza dei sensori di posizione; Pos2 = riposo'),
-        dict(nome=['CtrlK*', 'AccMot*', 'AccInverter*', 'EVM*', 'MC_*'], ruolo='attuatore'),
+        dict(nome=['CtrlK*'], ruolo='attuatore', richiede_uno_di=['V', 'K'],
+             nota='senza V ne K collegati e\' un segnaposto: nessun allarme'),
+        dict(nome=['AccMot*', 'AccInverter*', 'EVM*', 'MC_*'], ruolo='attuatore'),
         dict(nome=['RegTemp*', 'Raddr*', 'Dosatric*', 'Coperchi*', 'Moviment*', 'MovT_*', 'GalvMov*', 'Ultrasuon*',
                    'Livell*', 'Pomp*', 'Carro*', 'Trasf*', 'ModuloTrasf*', 'Rotobar*', 'Scrubber*', 'Chiller*',
                    'Analog*', 'Strument*', 'Inverter*', 'Pesatura*'], ruolo='attuatore',
