@@ -1882,10 +1882,22 @@ def extract(path):
             kept_ = set()
             if not CURRENT.get('not_activatable'):
                 kept_ = {fill_template(tpl, fields, cb, tlists, base_lc) for cb in combos}
+            # riferimenti allo schema (LAppStr...): in un messaggio non generato l'ingresso non e' collegato, il
+            # riferimento calcolato e' quello degli altri ingressi -> campo vuoto
+            ref_sds_ = {int(m_.group(1)) for pin_, op_ in ((an or {}).get('args') or {}).items()
+                        for m_ in [re.fullmatch(r'SD_(\d+)', pin_)]
+                        if m_ and re.match(r'L?AppStr', _norm_name(str(op_.get('text') or '')))}
+            blank_ = dict(kind='const', text="''", value='')
             for cb in expand_variants(sds_full):
                 t_ = fill_template(tpl, fields, cb, tlists, base_lc)
-                if t_ not in kept_ and t_ not in excluded:
-                    excluded.append(t_)
+                if t_ not in kept_:
+                    tb_ = fill_template(tpl, fields, {k_: (blank_ if k_ in ref_sds_ else v_) for k_, v_ in cb.items()},
+                                        tlists, base_lc).rstrip()
+                    if tb_ not in excluded:
+                        excluded.append(tb_)
+            if CURRENT.get('not_activatable') and ref_sds_:
+                text = fill_template(tpl, fields, {k_: (blank_ if k_ in ref_sds_ else v_) for k_, v_ in
+                                                   (sds_full if sds_full else sds).items()}, tlists, base_lc).rstrip()
         if excluded and DEADSET['hit'] and not CURRENT.get('not_activatable') and not act_ \
                 and not CURRENT.get('constpin') and rule_ is None:
             _ask(cur, r, 'varianti mai attivabili con i collegamenti attuali')
