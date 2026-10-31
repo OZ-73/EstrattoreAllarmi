@@ -1,0 +1,247 @@
+"""Regole dei blocchi: file aziendale (accanto all'exe) e file del progetto (cartella <progetto>_estrattore).
+
+Il file sceglie a quali blocchi applicare i meccanismi del motore; i meccanismi stanno nel codice."""
+import datetime
+import fnmatch
+import getpass
+import json
+import os
+import re
+import shutil
+import sys
+
+import yaml
+
+NOME_AZIENDALE = 'regole_aziendali.yaml'
+RUOLI = ('attuatore', 'gestione', 'generico')
+CAMPI_BLOCCO = {'nome', 'ruolo', 'dati_config_escludono', 'nota', 'chi', 'data', 'origine'}
+GENERALI = {
+    'false_su_segnale': ('promemoria', 'ignora'),
+    'false_su_EN': ('blocco_bypassato', 'ignora'),
+    'blocchi_sconosciuti': ('chiedi', 'generico'),
+}
+
+INTESTAZIONE = """\
+# Regole dell'Estrattore Allarmi
+#
+# Ogni voce di "blocchi" dice come trattare i blocchi (FB) che contengono allarmi:
+#   nome:  nome del blocco, anche piu' di uno, con * come jolly (es. "PosEV*" vale anche per PosEVb)
+#   ruolo: attuatore  -> se manca un collegamento fisico (sensore, feedback, ingresso) l'allarme o la
+#                        variante non viene generato; i dati dei DB invece non lo tolgono
+#          gestione   -> come attuatore (es. CicloJB, Servizi)
+#          generico   -> allarme sempre generabile
+#   dati_config_escludono: true -> i dati di configurazione del DB tolgono l'allarme
+#                        (PosEV: i bit di Config dicono se il sensore c'e')
+#   nota, chi, data: liberi, servono a ricordare perche' esiste la regola
+#
+# La prima voce che corrisponde vince; il file del progetto viene letto prima di questo.
+# "generali":
+#   false_su_segnale: promemoria (segnale collegato a FALSE -> allarme non generato) | ignora
+#   false_su_EN:      blocco_bypassato (FALSE sull'abilitazione della chiamata) | ignora
+#   blocchi_sconosciuti: chiedi (domanda nella scheda Domande, intanto generico) | generico
+"""
+
+PREDEFINITE = dict(
+    generali=dict(false_su_segnale='promemoria', false_su_EN='blocco_bypassato', blocchi_sconosciuti='chiedi'),
+    blocchi=[
+        dict(nome=['PosEV*'], ruolo='attuatore', dati_config_escludono=True,
+             nota='Config = presenza dei sensori di posizione; Pos2 = riposo'),
+        dict(nome=['CtrlK*', 'AccMot*', 'AccInverter*', 'EVM*', 'MC_*'], ruolo='attuatore'),
+        dict(nome=['RegTemp*', 'Raddr*', 'Dosatric*', 'Coperchi*', 'Moviment*', 'MovT_*', 'GalvMov*', 'Ultrasuon*',
+                   'Livell*', 'Pomp*', 'Carro*', 'Trasf*', 'ModuloTrasf*', 'Rotobar*', 'Scrubber*', 'Chiller*',
+                   'Analog*', 'Strument*', 'Inverter*', 'Pesatura*'], ruolo='attuatore',
+             nota='blocchi campo della galvanica, carri e trasferitori'),
+        dict(nome=['CicloJB*', 'Servizi*', 'GestioneCiclo*'], ruolo='gestione', nota='blocchi di gestione'),
+        dict(nome=['ManutenzionePredittiva*', 'PA_Singolo*'], ruolo='generico',
+             nota='controlli su valori impostati / allarmi generici: sempre generabili (salvo FALSE)'),
+    ])
+
+
+# ---------------------------------------------------------------------------------------------- percorsi
+def cartella_app():
+    if getattr(sys, 'frozen', False):
+        return os.path.dirname(sys.executable)
+    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def percorso_aziendale():
+    return os.path.join(cartella_app(), NOME_AZIENDALE)
+
+
+def nome_progetto(zap_path):
+    base = os.path.splitext(os.path.basename(zap_path))[0]
+    return re.sub(r'_\d{8}_\d{4}$', '', base)          # Comipont2600_20261030_1535 -> Comipont2600
+
+
+def _impostazioni_path():
+    d = os.environ.get('APPDATA') or os.path.expanduser('~')
+    return os.path.join(d, 'EstrattoreAllarmi', 'impostazioni.json')
+
+
+def _impostazioni():
+    try:
+        with open(_impostazioni_path(), encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return {}
+
+
+def _salva_impostazioni(d):
+    p = _impostazioni_path()
+    os.makedirs(os.path.dirname(p), exist_ok=True)
+    with open(p, 'w', encoding='utf-8') as f:
+        json.dump(d, f, ensure_ascii=False, indent=1)
+
+
+def cartella_progetto(zap_path):
+    """cartella scelta a mano per questo progetto, altrimenti <progetto>_estrattore accanto all'archivio"""
+    nome = nome_progetto(zap_path)
+    scelta = _impostazioni().get('cartelle', {}).get(nome)
+    if scelta and os.path.isdir(scelta):
+        return scelta
+    return os.path.join(os.path.dirname(os.path.abspath(zap_path)), nome + '_estrattore')
+
+
+def scegli_cartella_progetto(zap_path, cartella):
+    d = _impostazioni()
+    d.setdefault('cartelle', {})[nome_progetto(zap_path)] = cartella
+    _salva_impostazioni(d)
+
+
+def prepara_cartella(zap_path):
+    """crea la cartella del progetto e vi sposta i file della versione precedente dell'app"""
+    c = cartella_progetto(zap_path)
+    os.makedirs(c, exist_ok=True)
+    base = os.path.join(os.path.dirname(os.path.abspath(zap_path)), nome_progetto(zap_path))
+    for vecchio, nuovo in ((base + '_verificati.json', 'verificati.json'), (base + '_estrazioni', 'estrazioni')):
+        dst = os.path.join(c, nuovo)
+        if os.path.exists(vecchio) and not os.path.exists(dst):
+            try:
+                shutil.move(vecchio, dst)
+            except OSError:
+                pass
+    return c
+
+
+def percorso_progetto(zap_path):
+    return os.path.join(cartella_progetto(zap_path), 'regole.yaml')
+
+
+# ---------------------------------------------------------------------------------------------- lettura
+def _scrivi_nuovo(path, dati, intestazione=INTESTAZIONE):
+    with open(path, 'w', encoding='utf-8') as f:
+        f.write(intestazione + '\n')
+        yaml.safe_dump(dict(generali=dati.get('generali', {})), f, allow_unicode=True, sort_keys=False)
+        f.write('\n')
+        yaml.safe_dump(dict(blocchi=dati.get('blocchi', [])), f, allow_unicode=True, sort_keys=False,
+                       default_flow_style=None, width=110)
+
+
+def crea_aziendale_se_manca():
+    p = percorso_aziendale()
+    if not os.path.exists(p):
+        try:
+            _scrivi_nuovo(p, PREDEFINITE)
+        except OSError:
+            return None
+    return p
+
+
+def carica(path):
+    """(regole, errori). File assente -> regole vuote, nessun errore."""
+    if not path or not os.path.exists(path):
+        return dict(blocchi=[], generali={}), []
+    try:
+        with open(path, encoding='utf-8') as f:
+            d = yaml.safe_load(f) or {}
+    except (OSError, yaml.YAMLError) as e:
+        return dict(blocchi=[], generali={}), ['%s: file non leggibile (%s)' % (os.path.basename(path), e)]
+    errori = []
+    nome_f = os.path.basename(path)
+    if not isinstance(d, dict):
+        return dict(blocchi=[], generali={}), ['%s: il file deve contenere "generali" e "blocchi"' % nome_f]
+    blocchi = []
+    for i, b in enumerate(d.get('blocchi') or [], 1):
+        if not isinstance(b, dict) or not b.get('nome'):
+            errori.append('%s: voce %d di "blocchi" senza nome' % (nome_f, i))
+            continue
+        extra = set(b) - CAMPI_BLOCCO
+        if extra:
+            errori.append('%s: voce %d (%s): campi sconosciuti %s' % (nome_f, i, b['nome'], ', '.join(sorted(extra))))
+        if b.get('ruolo') not in RUOLI:
+            errori.append('%s: voce %d (%s): ruolo "%s" non valido (attuatore, gestione, generico)'
+                          % (nome_f, i, b['nome'], b.get('ruolo')))
+            continue
+        b = dict(b)
+        if isinstance(b['nome'], str):
+            b['nome'] = [b['nome']]
+        b['nome'] = [str(x) for x in b['nome']]
+        b['_file'] = nome_f
+        blocchi.append(b)
+    generali = {}
+    for k, v in (d.get('generali') or {}).items():
+        if k not in GENERALI:
+            errori.append('%s: impostazione generale sconosciuta "%s"' % (nome_f, k))
+        elif v not in GENERALI[k]:
+            errori.append('%s: %s = "%s" non valido (%s)' % (nome_f, k, v, ' | '.join(GENERALI[k])))
+        else:
+            generali[k] = v
+    # stesso nome in due voci dello stesso file
+    visti = {}
+    for b in blocchi:
+        for n in b['nome']:
+            if n.lower() in visti:
+                errori.append('%s: "%s" compare in piu\' voci (vale la prima)' % (nome_f, n))
+            visti[n.lower()] = True
+    return dict(blocchi=blocchi, generali=generali), errori
+
+
+def unisci(progetto, azienda):
+    g = dict(azienda.get('generali') or {})
+    g.update(progetto.get('generali') or {})
+    return dict(blocchi=list(progetto.get('blocchi') or []) + list(azienda.get('blocchi') or []), generali=g)
+
+
+def regola_per(regole, blocco):
+    for r in regole.get('blocchi') or []:
+        if any(fnmatch.fnmatchcase(blocco.lower(), p.lower()) for p in r['nome']):
+            return r
+    return None
+
+
+# ---------------------------------------------------------------------------------------------- scrittura
+def aggiungi(path, nome, ruolo, nota='', origine='risposta a una domanda'):
+    """aggiunge una voce in fondo a "blocchi" senza toccare il resto del file (commenti compresi)"""
+    voce = dict(nome=[nome], ruolo=ruolo)
+    if nota:
+        voce['nota'] = nota
+    voce.update(chi=getpass.getuser(), data=datetime.date.today().isoformat(), origine=origine)
+    if not os.path.exists(path):
+        intest = ('# Regole di questo progetto: valgono prima di quelle aziendali (%s).\n'
+                  '# Stesso formato del file aziendale.\n' % NOME_AZIENDALE)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        _scrivi_nuovo(path, dict(generali={}, blocchi=[voce]), intest)
+        return
+    with open(path, encoding='utf-8') as f:
+        testo = f.read()
+    d = yaml.safe_load(testo) or {}
+    chiavi = [m.group(1) for m in re.finditer(r'(?m)^([A-Za-z_]+):', testo)]
+    if chiavi and chiavi[-1] == 'blocchi' and isinstance(d.get('blocchi'), list):
+        pezzo = yaml.safe_dump([voce], allow_unicode=True, sort_keys=False, default_flow_style=None, width=110)
+        with open(path, 'a', encoding='utf-8') as f:
+            if not testo.endswith('\n'):
+                f.write('\n')
+            f.write(pezzo)
+    else:
+        d.setdefault('blocchi', []).append(voce)
+        with open(path, 'w', encoding='utf-8') as f:
+            yaml.safe_dump(d, f, allow_unicode=True, sort_keys=False, default_flow_style=None, width=110)
+
+
+def descrizione(path):
+    if not path:
+        return '-'
+    if not os.path.exists(path):
+        return '%s (non presente)' % path
+    t = datetime.datetime.fromtimestamp(os.path.getmtime(path)).strftime('%d/%m/%Y %H:%M')
+    return '%s (modificato %s)' % (path, t)

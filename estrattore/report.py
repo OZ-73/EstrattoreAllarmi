@@ -9,6 +9,11 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+try:
+    from . import regole
+except ImportError:
+    import regole
+
 # ---------------------------------------------------------------------------------------------- avvisi
 # Gravita': 1 = errore probabile nel progetto, 2 = da verificare, 3 = informativo
 CATEGORIES = [
@@ -119,9 +124,7 @@ class Risultato(object):
 
 # ---------------------------------------------------------------------------------------------- verificati
 def percorso_verificati(zap_path):
-    base = os.path.splitext(os.path.basename(zap_path))[0]
-    base = re.sub(r'_\d{8}_\d{4}$', '', base)        # Comipont2600_20261030_1535 -> Comipont2600
-    return os.path.join(os.path.dirname(os.path.abspath(zap_path)), base + '_verificati.json')
+    return os.path.join(regole.cartella_progetto(zap_path), 'verificati.json')
 
 
 def carica_verificati(path):
@@ -148,10 +151,7 @@ def salva_verificati(path, verificati):
 
 # ---------------------------------------------------------------------------------------------- confronto
 def percorso_storico(zap_path):
-    base = os.path.splitext(os.path.basename(zap_path))[0]
-    base = re.sub(r'_\d{8}_\d{4}$', '', base)
-    d = os.path.join(os.path.dirname(os.path.abspath(zap_path)), base + '_estrazioni')
-    return d
+    return os.path.join(regole.cartella_progetto(zap_path), 'estrazioni')
 
 
 def salva_estrazione(zap_path, data):
@@ -229,7 +229,7 @@ def _sheet(wb, title, headers, widths, rows, fills=None, nota=None):
     return ws
 
 
-def esporta_excel(path, ris, lingue, verificati=None, confronto=None, progetto=''):
+def esporta_excel(path, ris, lingue, verificati=None, confronto=None, progetto='', file_regole=()):
     """Elenco per la documentazione + controlli + traduzioni + non generati + riserve (+ confronto)"""
     wb = Workbook()
     info = wb.active
@@ -239,6 +239,7 @@ def esporta_excel(path, ris, lingue, verificati=None, confronto=None, progetto='
         ('Progetto: %s' % progetto, False),
         ('Data: %s' % datetime.datetime.now().strftime('%d/%m/%Y %H:%M'), False),
         ('Lingue: %s' % ', '.join(lingue), False),
+    ] + [('Regole: %s' % regole.descrizione(f), False) for f in file_regole] + [
         ('CPU: %s' % ', '.join(ris.data.get('cpus', [])), False),
         ('', False),
         ('Allarmi documentati (richiamati e generabili): %d' % len(ris.documentati), False),
@@ -288,7 +289,7 @@ def esporta_excel(path, ris, lingue, verificati=None, confronto=None, progetto='
     rows = []
     for a in sorted(ris.non_generati, key=key):
         tutto = not a.get('activatable', True)
-        motivo = [w for w in a.get('warnings') or [] if 'non attivabile' in w or 'senza sensore' in w or 'non generabili' in w]
+        motivo = [w for w in a.get('warnings') or [] if 'non attivabile' in w or 'senza sensore' in w or 'non generabili' in w or 'bypassato' in w]
         for t in a.get('variants_excluded') or all_texts(a):
             rows.append([a.get('cpu'), a.get('number'), a.get('instance'), t,
                          'allarme intero' if tutto else 'solo questa variante', '; '.join(motivo)])

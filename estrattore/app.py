@@ -12,9 +12,10 @@ import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
 try:
-    from . import report, zap21_alarms
+    from . import regole, report, zap21_alarms
 except ImportError:          # avvio diretto (python app.py)
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    import regole
     import report
     import zap21_alarms
 
@@ -22,18 +23,38 @@ VERSIONE = '1.0'
 TITOLO = 'Estrattore Allarmi TIA Portal'
 
 
-def esegui_estrazione(path):
+def carica_regole(zap_path):
+    """(regole unite, file usati, errori)"""
+    az = regole.crea_aziendale_se_manca() or regole.percorso_aziendale()
+    pr = regole.percorso_progetto(zap_path)
+    r_az, e_az = regole.carica(az)
+    r_pr, e_pr = regole.carica(pr)
+    return regole.unisci(r_pr, r_az), [az, pr], e_az + e_pr
+
+
+def esegui_estrazione(path, regole_unite=None):
     """estrazione in uno stato pulito del motore (variabili globali azzerate a ogni progetto)"""
     eng = importlib.reload(zap21_alarms)
     eng.PLACEHOLDER_MODE = 'doc'
+    if regole_unite is not None:
+        eng.set_rules(regole_unite)
     return eng.extract(path)
 
 
-class Tabella(ttk.Frame):
-    """Treeview con barre di scorrimento e ordinamento per colonna"""
+def _naturale(v):
+    try:
+        return (0, float(v), '')
+    except (TypeError, ValueError):
+        return (1, 0, str(v or '').lower())
 
-    def __init__(self, master, colonne, larghezze, **kw):
+
+class Tabella(ttk.Frame):
+    """Treeview con barre di scorrimento. Clic sul titolo di una colonna: passa al modo di ordinamento successivo
+    (di base crescente / decrescente; colonne con modi propri, es. Classe: A-Z, Z-A, priorita' alta, bassa)."""
+
+    def __init__(self, master, colonne, larghezze, ordini=None, **kw):
         super().__init__(master)
+        self.colonne = list(colonne)
         self.tv = ttk.Treeview(self, columns=colonne, show='headings', **kw)
         for c, w in zip(colonne, larghezze):
             self.tv.heading(c, text=c, command=lambda c=c: self.ordina(c))
@@ -46,27 +67,42 @@ class Tabella(ttk.Frame):
         xs.grid(row=1, column=0, sticky='ew')
         self.rowconfigure(0, weight=1)
         self.columnconfigure(0, weight=1)
-        self._desc = {}
+        self.ordini = ordini or {}
+        self.righe, self.extra = [], []
+        self.attivo = None          # (colonna, indice del modo)
 
-    def riempi(self, righe, tags=None):
+    def modi(self, col):
+        if col in self.ordini:
+            return self.ordini[col]
+        i = self.colonne.index(col)
+        k = lambda r, x, i=i: _naturale(r[i])
+        return [('\u25b2', k, False), ('\u25bc', k, True)]
+
+    def riempi(self, righe, tags=None, extra=None):
+        self.righe = list(righe)
+        self.extra = list(extra) if extra else [{} for _ in self.righe]
         self.tv.delete(*self.tv.get_children())
-        for i, r in enumerate(righe):
+        for i, r in enumerate(self.righe):
             self.tv.insert('', 'end', iid=str(i), values=[('' if v is None else v) for v in r],
                            tags=(tags[i],) if tags and tags[i] else ())
+        if self.attivo:
+            self._applica()
 
     def ordina(self, col):
-        d = self._desc.get(col, False)
-        items = [(self.tv.set(k, col), k) for k in self.tv.get_children('')]
+        if self.attivo and self.attivo[0] == col:
+            self.attivo = (col, (self.attivo[1] + 1) % len(self.modi(col)))
+        else:
+            self.attivo = (col, 0)
+        self._applica()
 
-        def chiave(x):
-            try:
-                return (0, float(x[0]), '')
-            except ValueError:
-                return (1, 0, x[0].lower())
-        items.sort(key=chiave, reverse=d)
-        for i, (_v, k) in enumerate(items):
-            self.tv.move(k, '', i)
-        self._desc[col] = not d
+    def _applica(self):
+        col, m = self.attivo
+        etichetta, chiave, inv = self.modi(col)[m]
+        ordine = sorted(range(len(self.righe)), key=lambda i: chiave(self.righe[i], self.extra[i]), reverse=inv)
+        for pos, i in enumerate(ordine):
+            self.tv.move(str(i), '', pos)
+        for c in self.colonne:
+            self.tv.heading(c, text=c if c != col else '%s  %s' % (c, etichetta))
 
 
 class App(tk.Tk):
@@ -83,6 +119,8 @@ class App(tk.Tk):
         self.ctr = []
         self.coda = queue.Queue()
         self.lingue_var = {}
+        self.regole_unite, self.file_regole, self.errori_regole = None, [], []
+        self.domande = []
         self._costruisci()
 
     # ------------------------------------------------------------------------------------------ layout
@@ -101,6 +139,13 @@ class App(tk.Tk):
         self.btn_xls.pack(side='right')
         self.fr_lingue = ttk.Frame(top)
         self.fr_lingue.pack(side='right', padx=12)
+        top2 = ttk.Frame(self, padding=(8, 0, 8, 4))
+        top2.pack(fill='x')
+        ttk.Button(top2, text='Regole…', command=self.finestra_regole).pack(side='left')
+        self.lbl_regole = ttk.Label(top2, text='', foreground='#555')
+        self.lbl_regole.pack(side='left', padx=10)
+        self.btn_riestrai = ttk.Button(top2, text='Rileggi il progetto', command=self.riestrai, state='disabled')
+        self.btn_riestrai.pack(side='right')
 
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill='both', expand=True, padx=8)
@@ -125,9 +170,15 @@ class App(tk.Tk):
         self.cb_classe.bind('<<ComboboxSelected>>', lambda e: self.mostra_allarmi())
         self.lbl_n = ttk.Label(flt, text='')
         self.lbl_n.pack(side='right')
-        self.t_all = Tabella(f, ('CPU', 'N°', 'Classe', 'Testo', 'Istanza'), (90, 55, 120, 650, 260))
+        nat = lambda r, x: _naturale(r[2])
+        prio = lambda r, x: (x.get('prio') or 0, _naturale(r[2]))
+        self.t_all = Tabella(f, ('CPU', 'N°', 'Classe', 'Testo', 'Istanza'), (90, 55, 190, 600, 260),
+                             ordini={'Classe': [('A\u2192Z', nat, False), ('Z\u2192A', nat, True),
+                                                ('priorità alta prima', prio, True),
+                                                ('priorità bassa prima', prio, False)]})
         self.t_all.pack(fill='both', expand=True)
         self.nb.add(f, text='Allarmi')
+        self.tab_all = f
 
         # Controlli
         f = ttk.Frame(self.nb, padding=4)
@@ -143,8 +194,10 @@ class App(tk.Tk):
                         command=self.mostra_controlli).pack(side='left', padx=12)
         self.lbl_ctr = ttk.Label(bar, text='')
         self.lbl_ctr.pack(side='right')
+        gr = lambda r, x: x.get('grav') or 9
         self.t_ctr = Tabella(f, ('Gravità', 'Categoria', 'CPU', 'N°', 'Istanza', 'Avviso', 'Verificato', 'Nota'),
-                             (110, 220, 80, 50, 200, 520, 70, 200), selectmode='extended')
+                             (110, 220, 80, 50, 200, 520, 70, 200), selectmode='extended',
+                             ordini={'Gravità': [('più gravi prima', gr, False), ('meno gravi prima', gr, True)]})
         self.t_ctr.tv.tag_configure('g1', background='#F8CBAD')
         self.t_ctr.tv.tag_configure('g2', background='#FFE699')
         self.t_ctr.tv.tag_configure('ok', background='#E2EFDA')
@@ -153,6 +206,30 @@ class App(tk.Tk):
                           'Le spunte vengono salvate accanto al progetto e restano valide nelle estrazioni successive.',
                   foreground='#555').pack(anchor='w', pady=(4, 0))
         self.nb.add(f, text='Controlli')
+        self.tab_ctr = f
+
+        # Domande
+        f = ttk.Frame(self.nb, padding=4)
+        ttk.Label(f, text='Blocchi con allarmi che nessuna regola copre e per i quali il ruolo cambia il risultato. '
+                          'Finché non rispondi vengono trattati come generici (allarmi sempre generabili).',
+                  foreground='#555').pack(anchor='w', pady=(0, 4))
+        self.t_dom = Tabella(f, ('Blocco', 'Perché', 'Allarmi', 'Esempi'), (180, 330, 60, 600))
+        self.t_dom.pack(fill='both', expand=True)
+        bar = ttk.Frame(f)
+        bar.pack(fill='x', pady=(4, 0))
+        ttk.Label(bar, text='Ruolo:').pack(side='left')
+        self.dom_ruolo = tk.StringVar(value='attuatore')
+        ttk.Combobox(bar, textvariable=self.dom_ruolo, state='readonly', width=11,
+                     values=list(regole.RUOLI)).pack(side='left', padx=4)
+        self.dom_dove = tk.StringVar(value='azienda')
+        ttk.Radiobutton(bar, text='per tutti i progetti', variable=self.dom_dove, value='azienda').pack(side='left', padx=(10, 0))
+        ttk.Radiobutton(bar, text='solo per questo progetto', variable=self.dom_dove, value='progetto').pack(side='left')
+        ttk.Label(bar, text='Nota:').pack(side='left', padx=(10, 0))
+        self.dom_nota = tk.StringVar()
+        ttk.Entry(bar, textvariable=self.dom_nota, width=40).pack(side='left', padx=4)
+        ttk.Button(bar, text='Rispondi', command=self.rispondi).pack(side='left', padx=6)
+        self.nb.add(f, text='Domande')
+        self.tab_dom = f
 
         self.t_tr = self._scheda('Traduzioni mancanti', ('Lingua', 'CPU', 'N°', 'Istanza', 'Testo (lingua base)'),
                                  (70, 90, 55, 260, 700))
@@ -161,6 +238,8 @@ class App(tk.Tk):
         self.t_ris = self._scheda('Riserve', ('CPU', 'N°', 'Istanza', 'Testo'), (90, 55, 300, 750))
         self.t_cf = self._scheda('Confronto', ('Modifica', 'CPU', 'N°', 'Istanza', 'Prima', 'Dopo'),
                                  (80, 90, 55, 240, 420, 420))
+        self.tab_tr, self.tab_ng, self.tab_ris, self.tab_cf = (self.t_tr.master, self.t_ng.master,
+                                                               self.t_ris.master, self.t_cf.master)
 
         bot = ttk.Frame(self, padding=(8, 4))
         bot.pack(fill='x')
@@ -184,18 +263,42 @@ class App(tk.Tk):
             return
         self.zap = p
         self.lbl_file.config(text=os.path.basename(p), foreground='#000')
+        self.riestrai()
+
+    def riestrai(self):
+        if not self.zap:
+            return
+        try:
+            regole.prepara_cartella(self.zap)
+        except OSError:
+            pass
+        self.regole_unite, self.file_regole, self.errori_regole = carica_regole(self.zap)
+        self._mostra_regole()
+        if self.errori_regole:
+            messagebox.showwarning(TITOLO, 'Nei file delle regole ci sono errori (le voci sbagliate vengono '
+                                           'ignorate):\n\n' + '\n'.join(self.errori_regole[:15]))
         self.btn_xls.config(state='disabled')
+        self.btn_riestrai.config(state='disabled')
         self.pb.start(12)
         self.t0 = time.time()
         self.stato.config(text='Lettura del progetto in corso…')
-        threading.Thread(target=self._lavoro, args=(p,), daemon=True).start()
+        threading.Thread(target=self._lavoro, args=(self.zap, self.regole_unite), daemon=True).start()
         self.after(200, self._controlla)
 
-    def _lavoro(self, p):
+    def _lavoro(self, p, reg):
         try:
-            self.coda.put(('ok', esegui_estrazione(p)))
+            self.coda.put(('ok', esegui_estrazione(p, reg)))
         except Exception:
             self.coda.put(('err', traceback.format_exc()))
+
+    def _mostra_regole(self):
+        az, pr = self.file_regole
+        t = 'Regole: aziendali %s' % ('✓' if os.path.exists(az) else '(assenti)')
+        t += ' · progetto %s' % (os.path.basename(os.path.dirname(pr)) + '\\regole.yaml' if os.path.exists(pr)
+                                  else '(nessuna)')
+        if self.errori_regole:
+            t += ' · %d errori nei file' % len(self.errori_regole)
+        self.lbl_regole.config(text=t, foreground='#B00' if self.errori_regole else '#555')
 
     def _controlla(self):
         try:
@@ -205,6 +308,7 @@ class App(tk.Tk):
             self.after(300, self._controlla)
             return
         self.pb.stop()
+        self.btn_riestrai.config(state='normal')
         if esito == 'err':
             self.stato.config(text='Errore durante la lettura del progetto.')
             messagebox.showerror(TITOLO, 'Non è stato possibile leggere il progetto.\n\n' + dato[-1500:])
@@ -250,7 +354,8 @@ class App(tk.Tk):
         righe = []
         for a in sorted(r.non_generati, key=key):
             tutto = not a.get('activatable', True)
-            motivo = '; '.join(w for w in a.get('warnings') or [] if 'non attivabile' in w or 'senza sensore' in w or 'non generabili' in w)
+            motivo = '; '.join(w for w in a.get('warnings') or [] if 'non attivabile' in w or 'senza sensore' in w or 'non generabili' in w
+                              or 'bypassato' in w)
             for t in a.get('variants_excluded') or report.all_texts(a):
                 righe.append((a.get('cpu'), a.get('number'), a.get('instance'), t,
                               'allarme intero' if tutto else 'solo questa variante', motivo))
@@ -268,9 +373,10 @@ class App(tk.Tk):
                        ' / '.join(report.all_texts(n))) for o, n in c['cambiati']]
         self.t_cf.riempi(righe)
         n = len(righe)
-        self.nb.tab(5, text='Confronto (%d)' % n if self.confronto else 'Confronto')
-        self.nb.tab(3, text='Non generati (%d)' % len(r.non_generati))
-        self.nb.tab(4, text='Riserve (%d)' % len(r.riserve))
+        self.nb.tab(self.tab_cf, text='Confronto (%d)' % n if self.confronto else 'Confronto')
+        self.nb.tab(self.tab_ng, text='Non generati (%d)' % len(r.non_generati))
+        self.nb.tab(self.tab_ris, text='Riserve (%d)' % len(r.riserve))
+        self.mostra_domande()
 
     def lingue(self):
         return [l for l, v in self.lingue_var.items() if v.get()]
@@ -279,7 +385,7 @@ class App(tk.Tk):
         if not self.ris:
             return
         q = self.cerca.get().strip().lower()
-        righe = []
+        righe, extra = [], []
         for a in sorted(self.ris.documentati, key=lambda a: (a.get('cpu') or '', a.get('number') or 0)):
             if self.cpu.get() not in ('Tutte', a.get('cpu')):
                 continue
@@ -290,7 +396,8 @@ class App(tk.Tk):
                 if q and q not in ' '.join(str(x) for x in riga).lower():
                     continue
                 righe.append(riga)
-        self.t_all.riempi(righe)
+                extra.append(dict(prio=a.get('priority') or 0))
+        self.t_all.riempi(righe, extra=extra)
         self.lbl_n.config(text='%d messaggi' % len(righe))
 
     def mostra_controlli(self):
@@ -299,11 +406,12 @@ class App(tk.Tk):
         self.ctr = [c for c in self.ris.controlli(self.verificati) if self.mostra_ver.get() or not c['verificato']]
         self.t_ctr.riempi([(report.GRAVITA[c['gravita']], c['categoria'], c['cpu'], c['numero'], c['istanza'],
                             c['avviso'], 'sì' if c['verificato'] else '', c['nota']) for c in self.ctr],
-                          tags=['ok' if c['verificato'] else 'g%d' % c['gravita'] for c in self.ctr])
+                          tags=['ok' if c['verificato'] else 'g%d' % c['gravita'] for c in self.ctr],
+                          extra=[dict(grav=c['gravita']) for c in self.ctr])
         tutti = self.ris.controlli(self.verificati)
         aperti = sum(1 for c in tutti if not c['verificato'])
         self.lbl_ctr.config(text='%d avvisi, %d da verificare' % (len(tutti), aperti))
-        self.nb.tab(1, text='Controlli (%d)' % aperti)
+        self.nb.tab(self.tab_ctr, text='Controlli (%d)' % aperti)
 
     def mostra_traduzioni(self):
         if not self.ris:
@@ -314,7 +422,7 @@ class App(tk.Tk):
             for a in sorted(tr.get(l, []), key=lambda a: (a.get('cpu') or '', a.get('number') or 0)):
                 righe.append((l, a.get('cpu'), a.get('number'), a.get('instance'), report.all_texts(a)[0]))
         self.t_tr.riempi(righe)
-        self.nb.tab(2, text='Traduzioni mancanti (%d)' % len(righe))
+        self.nb.tab(self.tab_tr, text='Traduzioni mancanti (%d)' % len(righe))
 
     # ------------------------------------------------------------------------------------------ azioni
     def segna(self, si):
@@ -337,6 +445,91 @@ class App(tk.Tk):
         self.nota.set('')
         self.mostra_controlli()
 
+    def mostra_domande(self):
+        if not self.ris:
+            return
+        if (self.regole_unite or {}).get('generali', {}).get('blocchi_sconosciuti') == 'generico':
+            self.domande = []
+        else:
+            self.domande = [q for q in self.ris.data.get('domande') or []
+                            if not regole.regola_per(self.regole_unite or {}, q['blocco'])]
+        self.t_dom.riempi([(q['blocco'], '; '.join(q['motivi']), len(q['allarmi']),
+                            ', '.join('%s %s' % (x.get('numero'), (x.get('istanza') or '').split('\\')[-1])
+                                      for x in q['allarmi'][:4]))
+                           for q in self.domande])
+        self.nb.tab(self.tab_dom, text='Domande (%d)' % len(self.domande) if self.domande else 'Domande')
+
+    def rispondi(self):
+        sel = self.t_dom.tv.selection()
+        if not sel:
+            messagebox.showinfo(TITOLO, 'Seleziona prima uno o più blocchi nella tabella.')
+            return
+        path = self.file_regole[0] if self.dom_dove.get() == 'azienda' else self.file_regole[1]
+        try:
+            for iid in sel:
+                q = self.domande[int(iid)]
+                regole.aggiungi(path, q['blocco'], self.dom_ruolo.get(), self.dom_nota.get().strip())
+        except OSError as e:
+            messagebox.showerror(TITOLO, 'Non riesco a scrivere il file delle regole:\n%s' % e)
+            return
+        self.dom_nota.set('')
+        self.regole_unite, self.file_regole, self.errori_regole = carica_regole(self.zap)
+        self._mostra_regole()
+        self.mostra_domande()
+        if messagebox.askyesno(TITOLO, 'Regola salvata in %s.\nRileggo il progetto per applicarla?' % path):
+            self.riestrai()
+
+    def finestra_regole(self):
+        w = tk.Toplevel(self)
+        w.title('Regole')
+        w.transient(self)
+        fr = ttk.Frame(w, padding=12)
+        fr.pack(fill='both', expand=True)
+        az = regole.crea_aziendale_se_manca() or regole.percorso_aziendale()
+        ttk.Label(fr, text='Regole aziendali (valgono per tutti i progetti):', font=('', 9, 'bold')).grid(
+            row=0, column=0, sticky='w')
+        ttk.Label(fr, text=regole.descrizione(az)).grid(row=1, column=0, sticky='w')
+        ttk.Button(fr, text='Apri', command=lambda: self._apri_file(az)).grid(row=1, column=1, padx=6)
+        r = 2
+        if self.zap:
+            pr = regole.percorso_progetto(self.zap)
+            ttk.Label(fr, text='Regole del progetto %s (valgono prima di quelle aziendali):'
+                      % regole.nome_progetto(self.zap), font=('', 9, 'bold')).grid(row=2, column=0, sticky='w', pady=(10, 0))
+            ttk.Label(fr, text=regole.descrizione(pr)).grid(row=3, column=0, sticky='w')
+            ttk.Button(fr, text='Apri', command=lambda: self._apri_file(pr, nuovo=True)).grid(row=3, column=1, padx=6)
+            ttk.Label(fr, text='Cartella del progetto: %s' % regole.cartella_progetto(self.zap)).grid(
+                row=4, column=0, sticky='w', pady=(10, 0))
+            ttk.Button(fr, text='Scegli altra…', command=lambda: self._scegli_cartella(w)).grid(row=4, column=1, padx=6, pady=(10, 0))
+            r = 5
+        if self.errori_regole:
+            ttk.Label(fr, text='Errori:', foreground='#B00').grid(row=r, column=0, sticky='w', pady=(10, 0))
+            ttk.Label(fr, text='\n'.join(self.errori_regole[:20]), foreground='#B00', justify='left').grid(
+                row=r + 1, column=0, columnspan=2, sticky='w')
+            r += 2
+        ttk.Label(fr, text='Dopo aver modificato un file, premi "Rileggi il progetto" per applicare le regole.',
+                  foreground='#555').grid(row=r, column=0, columnspan=2, sticky='w', pady=(12, 0))
+        ttk.Button(fr, text='Chiudi', command=w.destroy).grid(row=r + 1, column=1, sticky='e', pady=(8, 0))
+
+    def _apri_file(self, path, nuovo=False):
+        if not os.path.exists(path) and nuovo:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, 'w', encoding='utf-8') as f:
+                f.write('# Regole di questo progetto: valgono prima di quelle aziendali (%s).\n'
+                        '# Stesso formato del file aziendale. Esempio:\n'
+                        '#   - nome: [Chiller]\n#     ruolo: generico\n#     nota: qui il chiller non ha ritorni\n'
+                        'generali: {}\nblocchi: []\n' % regole.NOME_AZIENDALE)
+        if sys.platform == 'win32':
+            os.startfile(path)
+        else:
+            messagebox.showinfo(TITOLO, path)
+
+    def _scegli_cartella(self, w):
+        d = filedialog.askdirectory(title='Cartella del progetto (regole, spunte, storico)', parent=w)
+        if d:
+            regole.scegli_cartella_progetto(self.zap, d)
+            w.destroy()
+            self.finestra_regole()
+
     def esporta(self):
         if not self.ris:
             return
@@ -348,7 +541,7 @@ class App(tk.Tk):
             return
         try:
             report.esporta_excel(p, self.ris, self.lingue() or self.ris.languages, self.verificati,
-                                 self.confronto, progetto=os.path.basename(self.zap))
+                                 self.confronto, progetto=os.path.basename(self.zap), file_regole=self.file_regole)
         except PermissionError:
             messagebox.showerror(TITOLO, 'Il file è aperto in Excel: chiudilo e riprova.')
             return

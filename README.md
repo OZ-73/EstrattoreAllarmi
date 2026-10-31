@@ -15,13 +15,31 @@ degli allarmi di programma (Program_Alarm) con tutti i testi dinamici risolti, n
    - **Confronto**: differenze rispetto all'estrazione precedente dello stesso progetto.
 4. **Esporta Excel** salva tutto in un file `.xlsx`.
 
-Accanto all'archivio vengono creati:
-- `<progetto>_verificati.json`: gli avvisi segnati come verificati (validi anche per le estrazioni successive);
-- la cartella `<progetto>_estrazioni`: lo storico usato per il confronto.
+Accanto all'archivio viene creata la cartella `<progetto>_estrattore` (il nome del progetto senza la data):
+- `regole.yaml`: eccezioni di questo progetto (valgono prima delle regole aziendali);
+- `verificati.json`: gli avvisi segnati come verificati;
+- `estrazioni/`: lo storico usato per il confronto.
+
+Con **Regole… → Scegli altra…** si può usare un'altra cartella per il progetto (la scelta viene ricordata).
+
+## Regole
+Accanto all'exe c'è `regole_aziendali.yaml` (creato al primo avvio): dice per ogni tipo di blocco se è
+**attuatore**, **gestione** o **generico**. Si modifica con il Blocco note; la spiegazione dei campi è in testa al file.
+- attuatore / gestione: se manca un collegamento fisico (sensore, feedback, ingresso) l'allarme o la variante non
+  viene generato; i dati dei DB invece non lo tolgono (salvo `dati_config_escludono: true`, es. PosEV);
+- generico: allarme sempre generabile;
+- sempre: un FALSE sul segnale (promemoria) o sull'EN della chiamata (blocco bypassato) toglie l'allarme.
+
+I blocchi che nessuna regola copre e per cui il ruolo cambierebbe il risultato finiscono nella scheda **Domande**:
+la risposta viene scritta nel file aziendale o in quello del progetto.
+
+Ordinamento: clic sul titolo di una colonna; sulla colonna Classe i clic successivi passano tra A→Z, Z→A,
+priorità alta prima, priorità bassa prima.
 
 ## Struttura
 - `estrattore/zap21_alarms.py`: motore di lettura (si può usare anche da riga di comando:
   `python estrattore/zap21_alarms.py progetto.zap21 -o allarmi.json`).
 - `estrattore/report.py`: controlli, confronto, esportazione Excel.
+- `estrattore/regole.py`: file delle regole (aziendale e di progetto).
 - `estrattore/app.py`: finestra.
 - `.github/workflows/build.yml`: crea l'exe su GitHub a ogni modifica.

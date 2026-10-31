@@ -5,3 +5,5 @@ dist/
 *.zap*
 *_estrazioni/
 *_verificati.json
+regole_aziendali.yaml
+*_estrattore/

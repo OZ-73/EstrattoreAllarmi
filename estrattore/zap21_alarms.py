@@ -1032,18 +1032,60 @@ def DBVAL_VARIABLE(root, v):
     return True
 
 
-# blocchi attuatori e di gestione (regola di Oscar): solo per questi un collegamento mancante (sensore, feedback,
-# ingresso) rende l'allarme o la variante non generabile; i dati macchina sono statici. Negli altri blocchi l'allarme
-# e' sempre generabile, tranne quando il segnale e' collegato a una costante FALSE scritta nella rete (promemoria).
-ACTUATOR_RE = re.compile(r'(?i)^(PosEV|CtrlK|AccMot|AccInverter|EVM|MC_|RegTemp|Raddr|Dosatric|Coperchi|Moviment|MovT_|'
-                         r'GalvMov|Ultrasuon|Livell|Pomp|Carro|Trasf|ModuloTrasf|Rotobar|Scrubber|Chiller|Analog|'
-                         r'Strument|Inverter|Pesatura|CicloJB|Servizi|GestioneCiclo)')
+# Regole dei blocchi (file regole.yaml dell'app; qui i valori predefiniti). Ruoli:
+#   attuatore / gestione: un collegamento mancante (sensore, feedback, ingresso) rende l'allarme o la variante non
+#     generabile; i dati dei DB invece non lo tolgono (salvo dati_config_escludono: PosEV, Config = presenza sensori)
+#   generico: allarme sempre generabile (tranne FALSE sul segnale o sull'EN della chiamata)
+DEFAULT_RULES = dict(
+    blocchi=[
+        dict(nome=['PosEV*'], ruolo='attuatore', dati_config_escludono=True,
+             nota='Config = presenza dei sensori di posizione'),
+        dict(nome=['CtrlK*', 'AccMot*', 'AccInverter*', 'EVM*', 'MC_*'], ruolo='attuatore'),
+        dict(nome=['RegTemp*', 'Raddr*', 'Dosatric*', 'Coperchi*', 'Moviment*', 'MovT_*', 'GalvMov*', 'Ultrasuon*',
+                   'Livell*', 'Pomp*', 'Carro*', 'Trasf*', 'ModuloTrasf*', 'Rotobar*', 'Scrubber*', 'Chiller*',
+                   'Analog*', 'Strument*', 'Inverter*', 'Pesatura*'], ruolo='attuatore',
+             nota='blocchi campo della galvanica, carri e trasferitori'),
+        dict(nome=['CicloJB*', 'Servizi*', 'GestioneCiclo*'], ruolo='gestione'),
+        dict(nome=['ManutenzionePredittiva*', 'PA_Singolo*'], ruolo='generico'),
+    ],
+    generali=dict(false_su_segnale='promemoria', false_su_EN='blocco_bypassato', blocchi_sconosciuti='chiedi'))
+RULES = dict(blocchi=list(DEFAULT_RULES['blocchi']), generali=dict(DEFAULT_RULES['generali']))
+QUESTIONS = {}      # blocco senza regola il cui ruolo cambierebbe il risultato -> dati per la domanda
+
+
+def _ask(fb, r, motivo):
+    nm = (fb or '').split('.')[-1].strip()
+    q = QUESTIONS.setdefault(nm, dict(blocco=nm, motivi=[], allarmi=[]))
+    if motivo not in q['motivi']:
+        q['motivi'].append(motivo)
+    q['allarmi'].append(dict(cpu=CURRENT.get('cpu'), istanza=r.get('name'), numero=r.get('number')))
+
+
+def set_rules(rules):
+    """regole gia' unite (progetto prima di azienda prima dei predefiniti): dict(blocchi=[...], generali={...})"""
+    RULES['blocchi'] = list(rules.get('blocchi') or []) + list(DEFAULT_RULES['blocchi'])
+    g = dict(DEFAULT_RULES['generali'])
+    g.update(rules.get('generali') or {})
+    RULES['generali'] = g
+
+
+def rule_for(fb):
+    import fnmatch
+    nm = (fb or '').split('.')[-1].strip()
+    for r in RULES['blocchi']:
+        pats = r.get('nome') or []
+        if isinstance(pats, str):
+            pats = [pats]
+        if any(fnmatch.fnmatchcase(nm.lower(), str(p_).lower()) for p_ in pats):
+            return r
+    return None
 
 
 def is_actuator(fb):
     if os.environ.get('ZALLACT'):
         return True
-    return bool(ACTUATOR_RE.match((fb or '').split('.')[-1].strip()))
+    r = rule_for(fb)
+    return bool(r and r.get('ruolo') in ('attuatore', 'gestione'))
 
 
 DEADSET = dict(off=False, hit=False)   # regola del SET mai eseguibile: disattivabile per elencare le varianti escluse
@@ -1331,6 +1373,7 @@ def lang_name(lc):
 
 
 def extract(path):
+    QUESTIONS.clear()
     d = load_plf(path)
     E = expand(d)
     inst = parse_instances(E)
@@ -1638,7 +1681,12 @@ def extract(path):
                       and c_[1]['en'].get('constpin') for c_ in (chain or []))
         CURRENT['constpin'] = CURRENT['constpin'] or bypass_
         # i dati dei DB non tolgono l'allarme, salvo i bit di configurazione dei PosEV (= presenza dei sensori)
-        CURRENT['dbval_fallback'] = not re.match(r'(?i)PosEV', (cur or '').split('.')[-1])
+        rule_ = rule_for(cur)
+        CURRENT['dbval_fallback'] = not (rule_ or {}).get('dati_config_escludono')
+        if RULES['generali'].get('false_su_EN') == 'ignora':
+            bypass_ = False
+        if RULES['generali'].get('false_su_segnale') == 'ignora' and not bypass_:
+            CURRENT['constpin'] = False
         CURRENT['sig'] = interp_sig(chain, site) if site else True
         act_ = is_actuator(cur)
         if bypass_ and not os.environ.get('ZNOSIGNEVER'):
@@ -1649,6 +1697,8 @@ def extract(path):
             # solo avviso finche' la regola non e' verificata (Ga1900: RegTemp NoCondRaff, ManutenzionePredittiva)
             # regola di Oscar: se mancano i collegamenti (ingresso, sensore, feedback) l'allarme non viene generato;
             # il codice lo esprime con condizioni che senza collegamento non possono diventare vere
+            if not act_ and not CURRENT.get('constpin') and rule_ is None:
+                _ask(cur, r, 'condizione di allarme mai vera con i collegamenti attuali')
             if act_ or CURRENT.get('constpin'):
                 if not os.environ.get('ZNOSIGNEVER'):
                     CURRENT['not_activatable'] = True
@@ -1837,6 +1887,9 @@ def extract(path):
                 if t_ not in kept_ and t_ not in excluded:
                     excluded.append(t_)
         if excluded and DEADSET['hit'] and not CURRENT.get('not_activatable') and not act_ \
+                and not CURRENT.get('constpin') and rule_ is None:
+            _ask(cur, r, 'varianti mai attivabili con i collegamenti attuali')
+        if excluded and DEADSET['hit'] and not CURRENT.get('not_activatable') and not act_ \
                 and not CURRENT.get('constpin'):
             # blocco non attuatore: le varianti restano tutte (allarme sempre generabile)
             combos = expand_variants(sds_full)
@@ -1884,7 +1937,8 @@ def extract(path):
             values={str(k): v['text'] for k, v in sorted(sds.items())},
             texts_by_language=by_lang, warnings=warn))
     out.sort(key=lambda x: (x['cpu'] or '', x['number'] is None, x['number']))
-    return dict(perimetro='allarmi di programma; esclusi allarmi di sistema, degli oggetti tecnologici e automatici S7-GRAPH',
+    domande = sorted(QUESTIONS.values(), key=lambda q: q['blocco'].lower())
+    return dict(domande=domande, perimetro='allarmi di programma; esclusi allarmi di sistema, degli oggetti tecnologici e automatici S7-GRAPH',
                 cpus=[cpu_names[c] for c in cpu_ids],
                 excluded_technology_object_alarms=len(excluded_to),
                 excluded_graph_alarms=len(excluded_graph),
