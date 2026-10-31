@@ -20,6 +20,9 @@ CATEGORIES = [
     # (codice, descrizione, gravita', funzione che riconosce l'avviso)
     ('testo_assente', 'Richiamo a un testo assente nell\'elenco', 1, None),
     ('testo_dismesso', 'Testo segnato con # (non più usato) ma l\'allarme può scattare', 1, None),
+    ('ingresso_senza_rif', 'Ingresso senza riferimento allo schema nel nome del simbolo', 1, None),
+    ('rif_incrociato', 'Stesso riferimento su posizioni diverse dello stesso blocco', 1, None),
+    ('testo_duplicato', 'Stesso testo in allarmi di blocchi diversi', 2, None),
     ('collegamento_hmi', 'Nome scritto in una struttura HMI che il blocco non usa', 1,
      lambda w: w.startswith('collegamento HMI')),
     ('sensore_incrociato', 'Nome del sensore incrociato tra le posizioni', 1,
@@ -53,6 +56,33 @@ MOTIVI = ('non attivabile', 'senza sensore', 'non generabili', 'bypassato', 'seg
 
 def motivo_esclusione(a):
     return '; '.join(w for w in a.get('warnings') or [] if any(m in w for m in MOTIVI))
+
+
+REF_TESTO = re.compile(r'\(([A-Z]{1,4}\d[\w/.\-]*(?:\s*,\s*[A-Z]{1,4}\d[\w/.\-]*)*)\)')
+
+
+def riferimenti(testo):
+    out = []
+    for m in REF_TESTO.finditer(testo or ''):
+        out += [r for r in re.split(r'\s*,\s*', m.group(1)) if r]
+    return out
+
+
+def descrizione_senza_rif(testo):
+    t = REF_TESTO.sub('', testo or '')
+    t = re.sub(r'\b(ON|OFF)\b', '', t)
+    return re.sub(r'\s+', ' ', t.split(':')[-1]).strip()
+
+
+def istanza_blocco(a):
+    """istanza del blocco che contiene il Program_Alarm (percorso senza l'ultimo elemento)"""
+    parts = (a.get('instance') or '').split('\\')
+    return '\\'.join(parts[:-1]) or (a.get('db') or '')
+
+
+def _chiave_rif(r):
+    m = re.match(r'([A-Za-z]+)(\d+)(.*)', r)
+    return (m.group(1), int(m.group(2)), m.group(3)) if m else (r, 0, '')
 
 
 def alarm_key(a):
@@ -124,7 +154,7 @@ class Risultato(object):
         verificati = verificati or {}
         out = []
         for a in self.documentati:
-            for code, grav, testo in checks_of(a):
+            for code, grav, testo in checks_of(a) + self._globali().get(id(a), []):
                 v = verificati.get(alarm_key(a), {}).get(testo)
                 out.append(dict(gravita=grav, categoria=CAT_BY_CODE[code][1], codice=code, cpu=a.get('cpu'),
                                 numero=a.get('number'), istanza=a.get('instance'), db=a.get('db'),
@@ -132,6 +162,62 @@ class Risultato(object):
                                 chiave=alarm_key(a), dove=dove(a)))
         out.sort(key=lambda c: (c['verificato'], c['gravita'], c['cpu'] or '', c['numero'] or 0))
         return out
+
+    def _globali(self):
+        """controlli che confrontano allarmi diversi: {id(allarme): [(codice, gravita', testo)]}"""
+        if getattr(self, '_glob', None) is not None:
+            return self._glob
+        res = {}
+        doc = self.documentati
+        # ingressi senza riferimento allo schema (una sola segnalazione per blocco chiamato e ingresso)
+        visti = set()
+        for a in doc:
+            ik = (a.get('cpu'), istanza_blocco(a))
+            for x in a.get('ingressi') or []:
+                if not x.get('riferimento') and (ik, x['ingresso'], x['simbolo']) not in visti:
+                    visti.add((ik, x['ingresso'], x['simbolo']))
+                    res.setdefault(id(a), []).append(('ingresso_senza_rif', 1, 'Ingresso %s = "%s": manca il riferimento '
+                                                      'allo schema tra parentesi alla fine del nome' % (x['ingresso'], x['simbolo'])))
+        # stesso testo in blocchi diversi (copia-incolla senza cambiare nome o riferimento)
+        per_testo = {}
+        for a in doc:
+            for t in set(all_texts(a)):
+                per_testo.setdefault((a.get('cpu'), t), []).append(a)
+        for (cpu, t), lst in per_testo.items():
+            if len({istanza_blocco(a) for a in lst}) > 1:
+                for a in lst:
+                    altri = sorted({str(b.get('number')) for b in lst if istanza_blocco(b) != istanza_blocco(a)})
+                    res.setdefault(id(a), []).append(('testo_duplicato', 2, 'Testo "%s" uguale a quello degli allarmi N° %s'
+                                                      % (t, ', '.join(altri))))
+        # stesso riferimento su posizioni diverse dello stesso blocco (es. Avanti e Indietro con lo stesso SQ)
+        per_blocco = {}
+        for a in doc:
+            per_blocco.setdefault((a.get('cpu'), istanza_blocco(a)), []).append(a)
+        for lst in per_blocco.values():
+            uso = {}
+            for a in lst:
+                for t in all_texts(a):
+                    for r in riferimenti(t):
+                        uso.setdefault(r, {}).setdefault(descrizione_senza_rif(t), a)
+            for r, descr in uso.items():
+                ds = list(descr)
+                coppie = [(x, y) for i, x in enumerate(ds) for y in ds[i + 1:]
+                          if len(set(x.split()) ^ set(y.split())) == 2]
+                for x, y in coppie[:1]:
+                    a = descr[x]
+                    res.setdefault(id(a), []).append(('rif_incrociato', 1, 'Riferimento %s usato sia per "%s" sia per "%s"'
+                                                      % (r, x, y)))
+        self._glob = res
+        return res
+
+    def componenti(self):
+        """{riferimento: [(allarme, testo)]} per l'indice per componente"""
+        res = {}
+        for a in self.documentati:
+            for t in all_texts(a):
+                for r in riferimenti(t):
+                    res.setdefault(r, []).append((a, t))
+        return res
 
     def traduzioni(self):
         """{lingua: [allarmi senza traduzione]}"""
@@ -306,6 +392,14 @@ def esporta_excel(path, ris, lingue, verificati=None, confronto=None, progetto='
         for a in sorted(tr[l], key=key):
             rows.append([l, a.get('cpu'), a.get('number'), a.get('instance'), all_texts(a)[0]])
     _sheet(wb, 'Traduzioni mancanti', ['Lingua', 'CPU', 'N°', 'Istanza', 'Testo (lingua base)'], [10, 12, 7, 40, 90], rows)
+
+    comp = ris.componenti()
+    rows = []
+    for r in sorted(comp, key=_chiave_rif):
+        for a, t in sorted(comp[r], key=lambda x: key(x[0])):
+            rows.append([r, a.get('cpu'), a.get('number'), t, a.get('instance'), dove(a)])
+    _sheet(wb, 'Componenti', ['Riferimento', 'CPU', 'N°', 'Testo', 'Istanza', 'Dove'], [14, 12, 7, 80, 40, 70], rows,
+           nota='Indice per componente dello schema: per ogni riferimento, gli allarmi che lo citano.')
 
     rows = []
     for a in sorted(ris.non_generati, key=key):

@@ -10,6 +10,7 @@ degli allarmi di programma (Program_Alarm) con tutti i testi dinamici risolti, n
    - **Allarmi**: l'elenco per la documentazione (solo allarmi richiamati e generabili, una riga per messaggio).
    - **Controlli**: possibili errori nel progetto, per gravità. Selezionali e premi *Segna verificato*.
    - **Traduzioni mancanti**: testi non tradotti nelle lingue spuntate in alto.
+   - **Componenti**: indice per riferimento dello schema (SQ4305 → allarmi che lo citano).
    - **Non generati**: allarmi o varianti esclusi perché il codice non li può far scattare (collegamenti mancanti).
    - **Riserve**: istanze dichiarate ma non richiamate.
    - **Confronto**: differenze rispetto all'estrazione precedente dello stesso progetto.

@@ -234,6 +234,21 @@ class App(tk.Tk):
 
         self.t_tr = self._scheda('Traduzioni mancanti', ('Lingua', 'CPU', 'N°', 'Istanza', 'Testo (lingua base)'),
                                  (70, 90, 55, 260, 700))
+        f = ttk.Frame(self.nb, padding=4)
+        flt = ttk.Frame(f)
+        flt.pack(fill='x', pady=(0, 4))
+        ttk.Label(flt, text='Cerca componente:').pack(side='left')
+        self.cerca_comp = tk.StringVar()
+        self.cerca_comp.trace_add('write', lambda *a: self.mostra_componenti())
+        ttk.Entry(flt, textvariable=self.cerca_comp, width=30).pack(side='left', padx=4)
+        ttk.Label(flt, text='Indice per componente dello schema: per ogni riferimento, gli allarmi che lo citano.',
+                  foreground='#555').pack(side='left', padx=12)
+        rk = lambda r, x: report._chiave_rif(str(r[0]))
+        self.t_comp = Tabella(f, ('Riferimento', 'CPU', 'N°', 'Testo', 'Istanza', 'Dove'), (100, 110, 55, 520, 240, 420),
+                              ordini={'Riferimento': [('\u25b2', rk, False), ('\u25bc', rk, True)]})
+        self.t_comp.pack(fill='both', expand=True)
+        self.nb.add(f, text='Componenti')
+        self.tab_comp = f
         self.t_ng = self._scheda('Non generati', ('CPU', 'N°', 'Istanza', 'Testo', 'Esclusione', 'Motivo', 'Dove'),
                                  (90, 55, 240, 440, 130, 330, 420))
         self.t_ris = self._scheda('Riserve', ('CPU', 'N°', 'Istanza', 'Testo'), (90, 55, 300, 750))
@@ -391,6 +406,7 @@ class App(tk.Tk):
         self.nb.tab(self.tab_ng, text='Non generati (%d)' % len(r.non_generati))
         self.nb.tab(self.tab_ris, text='Riserve (%d)' % len(r.riserve))
         self.mostra_domande()
+        self.mostra_componenti()
 
     def lingue(self):
         return [l for l, v in self.lingue_var.items() if v.get()]
@@ -459,6 +475,20 @@ class App(tk.Tk):
             messagebox.showerror(TITOLO, 'Non riesco a salvare le spunte:\n%s' % e)
         self.nota.set('')
         self.mostra_controlli()
+
+    def mostra_componenti(self):
+        if not self.ris:
+            return
+        q = self.cerca_comp.get().strip().lower()
+        comp = self.ris.componenti()
+        righe = []
+        for r in sorted(comp, key=report._chiave_rif):
+            if q and q not in r.lower():
+                continue
+            for a, t in sorted(comp[r], key=lambda x: (x[0].get('cpu') or '', x[0].get('number') or 0)):
+                righe.append((r, a.get('cpu'), a.get('number'), t, a.get('instance'), report.dove(a)))
+        self.t_comp.riempi(righe)
+        self.nb.tab(self.tab_comp, text='Componenti (%d)' % len(comp))
 
     def mostra_domande(self):
         if not self.ris:

@@ -1334,6 +1334,34 @@ def runtime_placeholder(info):
     return '...'
 
 
+REF_IN_NAME = re.compile(r'\(([^()]*)\)\s*$')
+
+
+def _inputs(chain):
+    """ingressi del blocco da cui si ricava il riferimento allo schema (GetSymbolName): simbolo e riferimento"""
+    out = []
+    try:
+        if not chain or len(chain[-1]) < 4 or not chain[-1][3]:
+            return out
+        fb_, args_, caller_, inst_ = chain[-1][:4]
+        for pin in sorted(GSN_INPUTS.get(fb_, ())):
+            a = (args_ or {}).get(pin)
+            syms = None
+            if a and a.get('kind') in ('SimpleAccess', 'global'):
+                syms = [a.get('text') or '']
+            elif (caller_, inst_, pin) in RIFSYM_SYMS:
+                syms = RIFSYM_SYMS[(caller_, inst_, pin)]
+            if not syms:
+                continue
+            for sy in syms:
+                nm = _norm_name(sy)
+                m = REF_IN_NAME.search(nm)
+                out.append(dict(ingresso=pin, simbolo=nm, riferimento=(m.group(1).strip() if m else '')))
+    except Exception:
+        pass
+    return out
+
+
 def _net_number(owner, pos):
     ps = sorted(NETWORKS.get(owner) or ())
     return (ps.index(pos) + 1) if pos in ps else None, len(ps)
@@ -2028,7 +2056,8 @@ def extract(path):
             ack=ack, priority=prio, base_language=lang_name(base_lc) if base_lc else None,
             text_template=tpl, text=text, variants=variants, override=bool(over),
             values={str(k): v['text'] for k, v in sorted(sds.items())},
-            texts_by_language=by_lang, warnings=warn, location=_location(chain, cur, an)))
+            texts_by_language=by_lang, warnings=warn, location=_location(chain, cur, an),
+            ingressi=_inputs(chain)))
     out.sort(key=lambda x: (x['cpu'] or '', x['number'] is None, x['number']))
     domande = sorted(QUESTIONS.values(), key=lambda q: q['blocco'].lower())
     return dict(domande=domande, perimetro='allarmi di programma; esclusi allarmi di sistema, degli oggetti tecnologici e automatici S7-GRAPH',
@@ -2477,6 +2506,7 @@ def parse_flgnets(E, groups, heads):
 
 LOGIC_PINS = []      # (blocco, istanza, tipo chiamato, ingresso, blocco simbolo o None): ingresso collegato a logica
 GSN_INPUTS = {}      # tipo di blocco -> ingressi letti con GetSymbolName (per il riferimento allo schema)
+RIFSYM_SYMS = {}     # (blocco, istanza, ingresso) -> simboli collegati al Sym dei RifSym/SumRifSym che portano il segnale
 
 
 def build_gsn_inputs():
@@ -2520,13 +2550,15 @@ def _rifsym_wiring(owner, parts, wires, g):
         inst = p.find('Instance')
         ie = g.get(int(inst.get('RefId'))) if inst is not None and inst.get('RefId') else None
         info[int(p.get('UId'))] = (p.tag, p.get('Gate'), nm, ie)
-    outs = {}
+    outs, ocon_in = {}, {}
     for w in wires:
         ch = list(w)
         if not ch:
             continue
         s0 = ch[0]
         for k in ch[1:]:
+            if k.tag == 'PCon' and s0.tag == 'OCon':
+                ocon_in[(int(k.get('UId')), k.get('PinName'))] = int(s0.get('UId'))
             if k.tag == 'PCon' and s0.tag == 'PCon':
                 src[(int(k.get('UId')), k.get('PinName'))] = (int(s0.get('UId')), s0.get('PinName'))
             if k.tag == 'OCon' and s0.tag == 'PCon':
@@ -2556,6 +2588,28 @@ def _rifsym_wiring(owner, parts, wires, g):
         ie = t[3]
         iname = ie['name'] if ie['kind'] != 'MultInstAccess' else (ie.get('path') or [ie['name']])[0]
         LOGIC_PINS.append((owner, iname or '.'.join(ie.get('path') or []), t[2], pin, via))
+        if via:
+            # simboli collegati ai Sym dei blocchi simbolo da cui arriva il segnale
+            syms, stack, seen = [], [(su, sp)], set()
+            while stack and len(seen) < 40:
+                cu, cp = stack.pop()
+                if (cu, cp) in seen:
+                    continue
+                seen.add((cu, cp))
+                ti = info.get(cu)
+                if ti is None:
+                    continue
+                if ti[2] and ti[2].split('.')[-1] in ('RifSym', 'SumRifSym'):
+                    for (u_, p_), ou in ocon_in.items():
+                        if u_ == cu and (p_ or '').lower().startswith('sym'):
+                            for p in parts:
+                                if p.get('UId') == str(ou) and p.get('RefId'):
+                                    syms.append(operand_text(g.get(int(p.get('RefId'))))['text'])
+                    continue
+                for (u_, p_), v in src.items():
+                    if u_ == cu and (p_ == 'in' or (p_ or '').startswith('in')):
+                        stack.append(v)
+            RIFSYM_SYMS[(owner, iname or '.'.join(ie.get('path') or []), pin)] = syms
     for (uid, pin), (su, sp) in list(src.items()):
         t = info.get(uid)
         m = re.fullmatch(r'XPos(\d)', pin or '')
