@@ -1027,12 +1027,9 @@ SIG_NEVER = [False]
 DBVAL = dict(off=False)               # valori iniziali dei DB come costanti: disattivabile (dati impostabili da HMI)
 def DBVAL_VARIABLE(root, v):
     """Valore iniziale di un DB da non considerare fisso nel controllo della condizione SIG.
-    Regola di Oscar: i dati di configurazione (tipi, presenze, riferimenti, vasche, prodotti) sono statici; i
-    valori impostati (limiti, quote, numero passate...) possono cambiare e i controlli su di essi generano allarmi.
-    Si considerano impostazioni i valori numerici; bit e stringhe restano configurazione."""
-    if os.environ.get('ZDBVALALL'):
-        return True
-    return isinstance(v, (int, float)) and not isinstance(v, bool)
+    Regola di Oscar: i dati (configurazione, abilitazioni dei controlli, valori impostati) non tolgono l'allarme;
+    lo tolgono solo i collegamenti fisici mancanti (sensore, feedback, ingresso) e il FALSE sulla chiamata."""
+    return True
 
 
 # blocchi attuatori e di gestione (regola di Oscar): solo per questi un collegamento mancante (sensore, feedback,
@@ -1636,8 +1633,17 @@ def extract(path):
         # promemoria: un ingresso della chiamata del blocco collegato a una logica sempre FALSE
         CURRENT['constpin'] = bool(chain and len(chain[-1]) > 1 and isinstance(chain[-1][1], dict) and any(
             isinstance(v_, dict) and v_.get('constpin') for v_ in chain[-1][1].values()))
+        # blocco bypassato: FALSE sull'abilitazione (EN) della chiamata, a qualunque livello (promemoria/ripensamenti)
+        bypass_ = any(len(c_) > 1 and isinstance(c_[1], dict) and isinstance(c_[1].get('en'), dict)
+                      and c_[1]['en'].get('constpin') for c_ in (chain or []))
+        CURRENT['constpin'] = CURRENT['constpin'] or bypass_
+        # i dati dei DB non tolgono l'allarme, salvo i bit di configurazione dei PosEV (= presenza dei sensori)
+        CURRENT['dbval_fallback'] = not re.match(r'(?i)PosEV', (cur or '').split('.')[-1])
         CURRENT['sig'] = interp_sig(chain, site) if site else True
         act_ = is_actuator(cur)
+        if bypass_ and not os.environ.get('ZNOSIGNEVER'):
+            SIG_NEVER[0] = True
+            warn.append('blocco bypassato: chiamata abilitata da una costante FALSE (promemoria)')
         warn.extend(CURRENT['extra_warn'])
         if SIG_NEVER[0]:
             # solo avviso finche' la regola non e' verificata (Ga1900: RegTemp NoCondRaff, ManutenzionePredittiva)
@@ -1646,7 +1652,10 @@ def extract(path):
             if act_ or CURRENT.get('constpin'):
                 if not os.environ.get('ZNOSIGNEVER'):
                     CURRENT['not_activatable'] = True
-                warn.append('non attivabile: segnale collegato a una costante FALSE (promemoria)'
+                if bypass_:
+                    pass
+                else:
+                    warn.append('non attivabile: segnale collegato a una costante FALSE (promemoria)'
                             if CURRENT.get('constpin') and not act_ else
                             'non attivabile: la condizione SIG non puo\' mai diventare vera (collegamenti mancanti)')
         if an:
@@ -3551,7 +3560,7 @@ def kop_compile(owner, pos, parts, wires, g):
             # ingresso collegato a una logica sempre falsa (contatto su costante FALSE, allarme lasciato come
             # promemoria): l'ingresso vale FALSE come una costante
             for (u_, p_), s_ in list(inputs.items()):
-                if u_ == uid and s_[0] in ('pin', 'pwr') and p_ not in ('en',):
+                if u_ == uid and s_[0] in ('pin', 'pwr'):
                     try:
                         sv_ = _static_bool(power(uid, p_))
                     except RecursionError:
@@ -4410,7 +4419,7 @@ def interp_sig(chain, site):
     except (RecursionError, _Budget):
         FRAME_CACHE.clear()
         return True
-    if f is False and os.environ.get('ZDBVALSIG'):
+    if f is False and CURRENT.get('dbval_fallback') and not os.environ.get('ZNODBVALSIG'):
         # condizione falsa: si controlla che non dipenda solo dai valori iniziali dei DB (ricette, dati impostati
         # dall'operatore su HMI, es. DBJ.Testa7.C_NumPassate <= 0): in quel caso l'allarme resta
         DBVAL['off'] = True
@@ -4433,8 +4442,7 @@ def interp_sig(chain, site):
         DBVAL['roots'] = set()
         if f2 is not False:
             CURRENT.setdefault('extra_warn', []).append(
-                'condizione SIG falsa solo con i valori iniziali dei DB (dati modificabili, es. da HMI): '
-                'allarme mantenuto')
+                'condizione SIG falsa solo per i valori dei dati (DB): allarme mantenuto')
             return True
     if f is False:
         SIG_NEVER[0] = True       # SIG mai vero (es. CtrlK con V non collegato: SsPresV resta FALSE)
