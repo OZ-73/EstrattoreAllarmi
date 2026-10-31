@@ -1315,6 +1315,7 @@ def render_field(info, op, tlists, tl_id, lang=None):
 # 'values'; nel testo per la documentazione si mostra la forma del valore. 'tag' = mostra la variabile.
 PLACEHOLDER_MODE = 'doc'
 LANG_OVERRIDE = None   # lingue scelte dall'utente (--lingue)
+PROGRESS = None        # funzione (fatti, totale) chiamata durante la risoluzione degli allarmi (app)
 
 
 def runtime_placeholder(info):
@@ -1531,7 +1532,12 @@ def extract(path):
     excluded_graph = [r for r in inst if r['name'].split('\\')[-1] in GRAPH_ALARMS]
     inst = [r for r in inst if r['name'].split('\\')[-1] not in GRAPH_ALARMS]
     _only = os.environ.get('ZONLY')
-    for r in inst:
+    for i_r, r in enumerate(inst):
+        if PROGRESS is not None:
+            try:
+                PROGRESS(i_r, len(inst))
+            except Exception:
+                pass
         if _only and not re.search(_only, r['name']):
             continue
         t = types.get(r['type_obj'], {})

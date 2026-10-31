@@ -32,10 +32,11 @@ def carica_regole(zap_path):
     return regole.unisci(r_pr, r_az), [az, pr], e_az + e_pr
 
 
-def esegui_estrazione(path, regole_unite=None):
+def esegui_estrazione(path, regole_unite=None, avanzamento=None):
     """estrazione in uno stato pulito del motore (variabili globali azzerate a ogni progetto)"""
     eng = importlib.reload(zap21_alarms)
     eng.PLACEHOLDER_MODE = 'doc'
+    eng.PROGRESS = avanzamento
     if regole_unite is not None:
         eng.set_rules(regole_unite)
     return eng.extract(path)
@@ -133,7 +134,7 @@ class App(tk.Tk):
         top = ttk.Frame(self, padding=8)
         top.pack(fill='x')
         ttk.Button(top, text='Apri progetto (.zap)…', command=self.apri).pack(side='left')
-        self.lbl_file = ttk.Label(top, text='Nessun progetto aperto', foreground='#555')
+        self.lbl_file = ttk.Label(top, text='Nessun progetto aperto', foreground='#555', font=('Segoe UI', 12, 'bold'))
         self.lbl_file.pack(side='left', padx=10)
         self.btn_xls = ttk.Button(top, text='Esporta Excel…', command=self.esporta, state='disabled')
         self.btn_xls.pack(side='right')
@@ -172,7 +173,7 @@ class App(tk.Tk):
         self.lbl_n.pack(side='right')
         nat = lambda r, x: _naturale(r[2])
         prio = lambda r, x: (x.get('prio') or 0, _naturale(r[2]))
-        self.t_all = Tabella(f, ('CPU', 'N°', 'Classe', 'Testo', 'Istanza', 'Dove'), (90, 55, 190, 560, 240, 420),
+        self.t_all = Tabella(f, ('CPU', 'N°', 'Classe', 'Testo', 'Istanza', 'Dove'), (115, 55, 190, 540, 240, 420),
                              ordini={'Classe': [('A\u2192Z', nat, False), ('Z\u2192A', nat, True),
                                                 ('priorità alta prima', prio, True),
                                                 ('priorità bassa prima', prio, False)]})
@@ -279,6 +280,8 @@ class App(tk.Tk):
                                            'ignorate):\n\n' + '\n'.join(self.errori_regole[:15]))
         self.btn_xls.config(state='disabled')
         self.btn_riestrai.config(state='disabled')
+        self.avanz = None
+        self.pb.config(mode='indeterminate', value=0)
         self.pb.start(12)
         self.t0 = time.time()
         self.stato.config(text='Lettura del progetto in corso…')
@@ -287,7 +290,9 @@ class App(tk.Tk):
 
     def _lavoro(self, p, reg):
         try:
-            self.coda.put(('ok', esegui_estrazione(p, reg)))
+            def avanz(fatti, tot):
+                self.avanz = (fatti, tot)
+            self.coda.put(('ok', esegui_estrazione(p, reg, avanz)))
         except Exception:
             self.coda.put(('err', traceback.format_exc()))
 
@@ -304,10 +309,20 @@ class App(tk.Tk):
         try:
             esito, dato = self.coda.get_nowait()
         except queue.Empty:
-            self.stato.config(text='Lettura del progetto in corso… %d s' % (time.time() - self.t0))
+            av = getattr(self, 'avanz', None)
+            if av and av[1]:
+                if str(self.pb.cget('mode')) != 'determinate':
+                    self.pb.stop()
+                    self.pb.config(mode='determinate', maximum=av[1])
+                self.pb.config(value=av[0])
+                self.stato.config(text='Risoluzione degli allarmi: %d di %d (%d%%) · %d s' % (
+                    av[0], av[1], 100 * av[0] // av[1], time.time() - self.t0))
+            else:
+                self.stato.config(text='Lettura dell\'archivio e del programma… %d s' % (time.time() - self.t0))
             self.after(300, self._controlla)
             return
         self.pb.stop()
+        self.pb.config(mode='determinate', value=0)
         self.btn_riestrai.config(state='normal')
         if esito == 'err':
             self.stato.config(text='Errore durante la lettura del progetto.')
@@ -398,6 +413,7 @@ class App(tk.Tk):
                 extra.append(dict(prio=a.get('priority') or 0))
         self.t_all.riempi(righe, extra=extra)
         self.lbl_n.config(text='%d messaggi' % len(righe))
+        self.nb.tab(self.tab_all, text='Allarmi (%d)' % len(self.ris.documentati))
 
     def mostra_controlli(self):
         if not self.ris:
