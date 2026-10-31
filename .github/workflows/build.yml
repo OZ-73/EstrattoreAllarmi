@@ -27,10 +27,10 @@ jobs:
           pip install -r requirements.txt pyinstaller==6.11.1
 
       - name: Prova rapida (importa i moduli)
-        run: python -c "import estrattore.app, estrattore.report, estrattore.zap21_alarms"
+        run: python -c "import estrattore.app, estrattore.report, estrattore.zap21_alarms; from estrattore import report; assert report._dizionario('it') is not None"
 
       - name: Crea l'exe
-        run: pyinstaller --onefile --windowed --name EstrattoreAllarmi --collect-submodules estrattore avvia.py
+        run: pyinstaller --onefile --windowed --name EstrattoreAllarmi --collect-submodules estrattore --collect-data spellchecker avvia.py
 
       - uses: actions/upload-artifact@v5
         with:

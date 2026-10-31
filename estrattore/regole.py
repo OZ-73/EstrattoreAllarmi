@@ -242,6 +242,42 @@ def aggiungi(path, nome, ruolo, nota='', origine='risposta a una domanda'):
             yaml.safe_dump(d, f, allow_unicode=True, sort_keys=False, default_flow_style=None, width=110)
 
 
+# ---------------------------------------------------------------------------------------------- dizionario
+NOME_PAROLE = 'parole_aziendali.txt'
+
+
+def percorso_parole_aziendali():
+    return os.path.join(cartella_app(), NOME_PAROLE)
+
+
+def percorso_parole_progetto(zap_path):
+    return os.path.join(cartella_progetto(zap_path), 'parole.txt')
+
+
+def carica_parole(*paths):
+    """parole accettate dal controllo ortografico (una per riga, # = commento)"""
+    out = set()
+    for p in paths:
+        try:
+            with open(p, encoding='utf-8') as f:
+                for r in f:
+                    r = r.split('#')[0].strip()
+                    if r:
+                        out.add(r.lower())
+        except OSError:
+            pass
+    return out
+
+
+def aggiungi_parola(path, parola):
+    nuovo = not os.path.exists(path)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, 'a', encoding='utf-8') as f:
+        if nuovo:
+            f.write('# Parole accettate dal controllo ortografico dei testi (una per riga)\n')
+        f.write(parola.strip() + '\n')
+
+
 def descrizione(path):
     if not path:
         return '-'

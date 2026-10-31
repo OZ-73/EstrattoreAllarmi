@@ -187,6 +187,7 @@ class App(tk.Tk):
         bar.pack(fill='x', pady=(0, 4))
         ttk.Button(bar, text='Segna verificato', command=lambda: self.segna(True)).pack(side='left')
         ttk.Button(bar, text='Togli verificato', command=lambda: self.segna(False)).pack(side='left', padx=4)
+        ttk.Button(bar, text='Parola corretta', command=self.parola_corretta).pack(side='left', padx=(12, 0))
         ttk.Label(bar, text='Nota:').pack(side='left', padx=(12, 0))
         self.nota = tk.StringVar()
         ttk.Entry(bar, textvariable=self.nota, width=50).pack(side='left', padx=4)
@@ -343,7 +344,8 @@ class App(tk.Tk):
             self.stato.config(text='Errore durante la lettura del progetto.')
             messagebox.showerror(TITOLO, 'Non è stato possibile leggere il progetto.\n\n' + dato[-1500:])
             return
-        self.ris = report.Risultato(dato, self.zap)
+        self.parole = regole.carica_parole(regole.percorso_parole_aziendali(), regole.percorso_parole_progetto(self.zap))
+        self.ris = report.Risultato(dato, self.zap, self.parole)
         self.verificati = report.carica_verificati(report.percorso_verificati(self.zap))
         self.confronto = None
         try:
@@ -574,6 +576,25 @@ class App(tk.Tk):
             regole.scegli_cartella_progetto(self.zap, d)
             w.destroy()
             self.finestra_regole()
+
+    def parola_corretta(self):
+        sel = [self.ctr[int(i)] for i in self.t_ctr.tv.selection()]
+        parole = sorted({c['parola'] for c in sel if c.get('parola')})
+        if not parole:
+            messagebox.showinfo(TITOLO, 'Seleziona una o più righe "Possibile errore di battitura": la parola viene '
+                                        'aggiunta al dizionario aziendale e non verrà più segnalata.')
+            return
+        path = regole.percorso_parole_aziendali()
+        try:
+            for p_ in parole:
+                regole.aggiungi_parola(path, p_)
+        except OSError as e:
+            messagebox.showerror(TITOLO, 'Non riesco a scrivere il dizionario:\n%s' % e)
+            return
+        self.parole |= {p_.lower() for p_ in parole}
+        self.ris = report.Risultato(self.ris.data, self.zap, self.parole)
+        self.mostra_controlli()
+        self.stato.config(text='Aggiunte al dizionario (%s): %s' % (path, ', '.join(parole)))
 
     def esporta(self):
         if not self.ris:

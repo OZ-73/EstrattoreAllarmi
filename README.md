@@ -31,6 +31,10 @@ Accanto all'exe c'è `regole_aziendali.yaml` (creato al primo avvio): dice per o
 - generico: allarme sempre generabile;
 - sempre: un FALSE sul segnale (promemoria) o sull'EN della chiamata (blocco bypassato) toglie l'allarme.
 
+Controllo ortografico: una parola rara molto simile a una frequente negli stessi testi (es. *Temperarure* /
+*Temperature*) viene segnalata tra i Controlli. Con **Parola corretta** la si aggiunge a `parole_aziendali.txt`
+(accanto all'exe, una parola per riga) e non viene più segnalata; `parole.txt` nella cartella del progetto vale solo lì.
+
 I blocchi che nessuna regola copre e per cui il ruolo cambierebbe il risultato finiscono nella scheda **Domande**:
 la risposta viene scritta nel file aziendale o in quello del progetto.
 

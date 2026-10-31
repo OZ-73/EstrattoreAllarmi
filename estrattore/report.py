@@ -23,6 +23,7 @@ CATEGORIES = [
     ('ingresso_senza_rif', 'Ingresso senza riferimento allo schema nel nome del simbolo', 1, None),
     ('rif_incrociato', 'Stesso riferimento su posizioni diverse dello stesso blocco', 1, None),
     ('testo_duplicato', 'Stesso testo in allarmi di blocchi diversi', 2, None),
+    ('ortografia', 'Possibile errore di battitura nel testo', 2, None),
     ('collegamento_hmi', 'Nome scritto in una struttura HMI che il blocco non usa', 1,
      lambda w: w.startswith('collegamento HMI')),
     ('sensore_incrociato', 'Nome del sensore incrociato tra le posizioni', 1,
@@ -85,6 +86,80 @@ def _chiave_rif(r):
     return (m.group(1), int(m.group(2)), m.group(3)) if m else (r, 0, '')
 
 
+_DIZ = {}
+
+
+def _dizionario(lingua):
+    """dizionario generico (solo per escludere parole comuni); assente -> vuoto"""
+    if lingua not in _DIZ:
+        try:
+            from spellchecker import SpellChecker
+            _DIZ[lingua] = SpellChecker(language=lingua)
+        except Exception:
+            _DIZ[lingua] = None
+    return _DIZ[lingua]
+
+
+def _lev(a, b, maxd=2):
+    if abs(len(a) - len(b)) > maxd:
+        return maxd + 1
+    prev = list(range(len(b) + 1))
+    for i, ca in enumerate(a, 1):
+        cur = [i]
+        for j, cb in enumerate(b, 1):
+            cur.append(min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + (ca != cb)))
+        if min(cur) > maxd:
+            return maxd + 1
+        prev = cur
+    return prev[-1]
+
+
+_PAROLA = re.compile(r'[A-Za-zÀ-ÿ]{5,}')
+
+
+def controllo_ortografico(allarmi, accettate=()):
+    """[(allarme, testo dell'avviso)]: una segnalazione per parola sospetta e lingua.
+    Una parola e' sospetta se non e' nei dizionari, compare poco e somiglia (1-2 lettere, stessa iniziale, non solo
+    la desinenza) a una parola molto piu' frequente negli stessi testi: es. Temperarure / Temperature."""
+    conta, primo = {}, {}
+    for a in allarmi:
+        vs = a.get('variants') or [dict(texts_by_language=a.get('texts_by_language') or {}, text=a.get('text'))]
+        for v in vs:
+            tl = v.get('texts_by_language') or {}
+            if not tl and v.get('text'):
+                tl = {a.get('base_language') or 'it-IT': v['text']}
+            for lang, t in tl.items():
+                t = re.sub(r'<[^>]*>|\[[^\]]*\]', ' ', t or '')
+                for w in _PAROLA.findall(t):
+                    if w.isupper():
+                        continue
+                    k = (lang[:2].lower(), w.lower())
+                    conta[k] = conta.get(k, 0) + 1
+                    primo.setdefault(k, (a, lang, w))
+    per_lingua = {}
+    for (l, w), n in conta.items():
+        per_lingua.setdefault(l, {})[w] = n
+    out = []
+    for l, cnt in per_lingua.items():
+        diz = [d for d in (_dizionario(l), _dizionario('en') if l != 'en' else None) if d is not None]
+        for w, n in sorted(cnt.items()):
+            if w in accettate or any(w in d for d in diz):
+                continue
+            best = None
+            for v, m in cnt.items():
+                if v == w or v[0] != w[0] or m < max(3 * n, 2) or abs(len(v) - len(w)) > 2:
+                    continue
+                cp = len(os.path.commonprefix([v, w]))
+                if cp >= min(len(v), len(w)) - 2:
+                    continue        # stessa radice, cambia solo la desinenza: plurale, femminile, intervento/intervenuta
+                if _lev(w, v) <= (1 if len(w) < 7 else 2) and (best is None or m > best[1]):
+                    best = (v, m)
+            if best:
+                a, lang, orig = primo[(l, w)]
+                out.append((a, 'Parola «%s» (%s, %d volte): forse «%s» (%d volte)?' % (orig, lang, n, best[0], best[1])))
+    return out
+
+
 def alarm_key(a):
     return '%s|%s|%s' % (a.get('cpu'), a.get('db'), a.get('instance'))
 
@@ -129,9 +204,10 @@ def missing_translations(a):
 class Risultato(object):
     """Risultato di un'estrazione con le viste che servono all'app."""
 
-    def __init__(self, data, zap_path=None):
+    def __init__(self, data, zap_path=None, parole=None):
         self.data = data
         self.zap_path = zap_path
+        self.parole = {p.lower() for p in (parole or ())}
         self.alarms = data.get('alarms', [])
         self.languages = data.get('languages', [])
 
@@ -159,7 +235,8 @@ class Risultato(object):
                 out.append(dict(gravita=grav, categoria=CAT_BY_CODE[code][1], codice=code, cpu=a.get('cpu'),
                                 numero=a.get('number'), istanza=a.get('instance'), db=a.get('db'),
                                 avviso=testo, verificato=bool(v), nota=(v or {}).get('nota') or '',
-                                chiave=alarm_key(a), dove=dove(a)))
+                                chiave=alarm_key(a), dove=dove(a),
+                                parola=testo.split('«')[1].split('»')[0] if code == 'ortografia' else None))
         out.sort(key=lambda c: (c['verificato'], c['gravita'], c['cpu'] or '', c['numero'] or 0))
         return out
 
@@ -207,6 +284,9 @@ class Risultato(object):
                     a = descr[x]
                     res.setdefault(id(a), []).append(('rif_incrociato', 1, 'Riferimento %s usato sia per "%s" sia per "%s"'
                                                       % (r, x, y)))
+        # errori di battitura: parola rara molto simile a una frequente nello stesso progetto e lingua
+        for a, testo in controllo_ortografico(doc, self.parole):
+            res.setdefault(id(a), []).append(('ortografia', 2, testo))
         self._glob = res
         return res
 
