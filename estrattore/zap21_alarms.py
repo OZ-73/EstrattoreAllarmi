@@ -45,6 +45,10 @@ U32 = struct.Struct('<I')
 
 def load_plf(path):
     with zipfile.ZipFile(path) as z:
+        # alcuni archivi (es. .zap17) hanno i separatori con backslash nei nomi
+        for i in z.infolist():
+            if i.filename.replace('\\', '/') == PLF:
+                return z.read(i)
         return z.read(PLF)
 
 
@@ -1068,6 +1072,9 @@ DEFAULT_RULES = dict(
                    'Livell*', 'Pomp*', 'Carro*', 'Trasf*', 'ModuloTrasf*', 'Rotobar*', 'Scrubber*', 'Chiller*',
                    'Analog*', 'Strument*', 'Inverter*', 'Pesatura*'], ruolo='attuatore',
              nota='blocchi campo della galvanica, carri e trasferitori'),
+        dict(nome=['RotK*'], ruolo='attuatore', dati_config_escludono=True, statiche_iniziali_false=True,
+             nota='nastri: Config = presenza di EDM, sensore di arresto, controllo V (non conta il collegamento)',
+             default_ingressi=dict(ManStop=True, V=True, ConInd=True, AbiAll=True)),
         dict(nome=['CicloJB*', 'Servizi*', 'GestioneCiclo*'], ruolo='gestione'),
         dict(nome=['ManutenzionePredittiva*', 'PA_Singolo*'], ruolo='generico'),
     ],
@@ -1771,6 +1778,8 @@ def extract(path):
         SIG_NEVER[0] = False
         DEADSET['hit'] = False
         CURRENT['extra_warn'] = []
+        CURRENT['sd_notes'] = []
+        CURRENT['acc_dead'] = False
         # promemoria: un ingresso della chiamata del blocco collegato a una logica sempre FALSE
         CURRENT['constpin'] = bool(chain and len(chain[-1]) > 1 and isinstance(chain[-1][1], dict) and any(
             isinstance(v_, dict) and v_.get('constpin') for v_ in chain[-1][1].values()))
@@ -1917,6 +1926,13 @@ def extract(path):
         else:
             if not CURRENT.get('srv'):        # servizi: l'uso si decide dalla regola dei comandi .Inc/.Start
                 warn.append('rete Program_Alarm %s non trovata in %s' % (parts[-1], cur))
+        if CURRENT.get('acc_dead') and act_ and not os.environ.get('ZNOSIGNEVER'):
+            CURRENT['not_activatable'] = True
+            warn.append("non attivabile: nessuna delle condizioni che compongono il numero dell'allarme puo' "
+                        "diventare vera (bit di configurazione o collegamenti mancanti)")
+        for n_ in CURRENT.get('sd_notes', []):
+            if n_ not in warn:
+                warn.append(n_)
         # struttura HMI: se HMI_opz e' collegato il blocco usa quella esterna (LHMI ?= HMI_opz), altrimenti la
         # propria statica HMI. Un nome di simbolo scritto nella HMI interna (es. Ret_Val di SumRifSym) mentre
         # HMI_opz e' collegato non viene mai letto: errore di collegamento nel progetto (OMB BloccoGrandi)
@@ -2450,6 +2466,7 @@ def parse_flgnets(E, groups, heads):
             pass
         # pin -> operando
         con = {}
+        logic_in = {}
         if wires is not None:
             for w in wires:
                 ocon = [int(c.get('UId')) for c in w if c.tag.endswith('OCon')]
@@ -2457,6 +2474,12 @@ def parse_flgnets(E, groups, heads):
                 for ou in ocon:
                     for (pu, pin) in pcon:
                         con.setdefault(pu, {})[pin] = ou
+                # ingresso alimentato da una logica (contatti, comparatori, uscita di un altro blocco): e' collegato
+                ch_ = list(w)
+                if ch_ and ch_[0].tag == 'PCon':
+                    for k_ in ch_[1:]:
+                        if k_.tag == 'PCon' and k_.get('PinName') not in ('en', 'eno'):
+                            logic_in.setdefault(int(k_.get('UId')), set()).add(k_.get('PinName'))
         for p in parts:
             tag = p.tag.split('}')[-1]
             if tag == 'Part' and p.get('Gate') in ('Move', 'S_Move'):
@@ -2494,6 +2517,9 @@ def parse_flgnets(E, groups, heads):
             for (o_, p_, u_, pin_), v_ in KOP_CONST_PINS.items():
                 if o_ == owner and p_ == pos and u_ == uid and pin_ not in args:
                     args[pin_] = dict(kind='const', text='FALSE', value='FALSE', lit='FALSE', constpin=True)
+            for pin_ in logic_in.get(uid, ()):
+                if pin_ not in args and not os.environ.get('ZNOLOGICIN'):
+                    args[pin_] = dict(kind='logic', text='(logica)')
             CALL_POS[id(args)] = (pos, 10 ** 6)     # posizione della chiamata (fine della rete)
             CALL_NET[id(args)] = pos
             calls.append(dict(owner=owner, lang='KOP', callee=callee['name'] if callee else None,
@@ -4030,13 +4056,18 @@ class Frame(object):
             self.memo[k] = [(True, Rt(self.tag + ':' + name))]
             return self.memo[k]
         before = [s_ for s_ in sts if s_['key'] < idx]
+        acc = self._accumulator(name, sts, before, depth) if before and len(before) == len(sts) else None
+        if acc is not None:
+            self.memo[k] = acc
+            return acc
         if not before and sts and idx != INF:
             # statica scritta piu' avanti nel blocco: valore del ciclo precedente, oppure (primo ciclo) il
             # valore iniziale. Serve per le inizializzazioni del tipo FirstScan := FALSE in fondo al blocco.
             prev = self.read(name, INF, depth + 1)
             p_ = ('a', self.tag + ':primo ciclo')
             ini_ = self.initial(name, depth)
-            if (os.environ.get('ZLATCH') and all(isinstance(x, Rt) and x.init for _, x in ini_)
+            if ((os.environ.get('ZLATCH') or rule_field(self.fb, 'statiche_iniziali_false'))
+                    and all(isinstance(x, Rt) and x.init for _, x in ini_)
                     and self.type_default(name) is False
                     and (BLOCK_IDENT.get(self.fb, {}).get(name) or (None, None))[1] in ('S', 'D')):
                 ini_ = [(True, False)]       # statica Bool non a ritenzione: all'avvio vale FALSE
@@ -4045,6 +4076,10 @@ class Frame(object):
         else:
             v = self.initial(name, depth)
             dead_set = False
+            if (rule_field(self.fb, 'statiche_iniziali_false') and all(isinstance(x, Rt) and x.init for _, x in v)
+                    and self.type_default(name) is False and name.split('.')[0] not in self.args
+                    and (BLOCK_IDENT.get(self.fb, {}).get(name) or (None, None))[1] in ('S', 'D')):
+                v = [(True, False)]          # statica Bool non a ritenzione: all'avvio vale FALSE
             for s_ in before:
                 g_ = self.cond(s_['guard'], s_['key'], depth + 1)
                 if g_ is False:
@@ -4120,6 +4155,46 @@ class Frame(object):
                     v = [(at_, True), (F_not(at_), False)]
         self.memo[k] = v
         return v
+
+    def _accumulator(self, name, sts, before, depth):
+        """Numero dell'allarme costruito sommando incrementi condizionati a una variabile Temp mai azzerata
+        (RotK: PA_NrAl := PA_NrAl + k  se AL.<x>). Senza il valore di partenza l'interprete non saprebbe che numero
+        e'; le Temp della S7-1500 partono dal valore di default (0) a ogni ciclo. Una variante per ogni condizione (quella dell'allarme che scatta):
+        se due condizioni fossero vere insieme il numero sarebbe la somma, e il messaggio sbagliato."""
+        if name in self.args or '.' in name:
+            return None
+        incs = []
+        for s_ in sts:
+            e = s_['expr']
+            if e[0] != 'fn' or e[1] not in ('ADD', 'SUB') or len(e[2]) != 2:
+                return None
+            (p1, a1), (p2, a2) = e[2]
+            if a1[0] != 'op' or a1[1].get('kind') != 'local' or _norm_name(a1[1].get('text')) != name:
+                return None
+            incs.append((s_, a2, -1 if e[1] == 'SUB' else 1))
+        ini = self.initial(name, depth)
+        if not all(isinstance(x, Rt) and x.init for _, x in ini):
+            return None
+        alts, none = [], True
+        every = []
+        for s_, a2, sg in incs:
+            g_ = self.cond(s_['guard'], s_['key'], depth + 1)
+            for _c, kv0 in self.eval(a2, s_['key'], depth + 1):
+                if not isinstance(kv0, Rt):
+                    every.append(sg * kv0)
+            if g_ is False:
+                continue
+            none = F_and(none, F_not(g_))
+            for c_, kv in self.eval(a2, s_['key'], depth + 1):
+                cc = F_and(g_, c_)
+                if cc is False:
+                    continue
+                alts.append((cc, Rt('incremento') if isinstance(kv, Rt) else sg * kv))
+        if not alts:
+            CURRENT['acc_dead'] = True      # nessuna condizione puo' incrementare il numero: allarme non generabile
+            # valori possibili elencati comunque (testo descrittivo dell'allarme non generato)
+            alts = [(('a', 'acc%s:%d' % (self.tag, i_)), v_) for i_, v_ in enumerate(every)] or [(True, 0)]
+        return A_norm(alts)
 
     def first_scan_value(self, name, v):
         """Statica scritta solo al primo ciclo (es. CtrlK: SsPresV/SsPresK da GetSymbolName con FirstScan):
@@ -4207,6 +4282,9 @@ class Frame(object):
 
     def initial(self, name, depth=0):
         root = name.split('.')[0]
+        if (name.endswith('.Q') and self.by_t.get(name) and name not in self.args
+                and not os.environ.get('ZNOTONINIT')):
+            return [(True, False)]       # uscita Q di un temporizzatore (statica): all'avvio FALSE
         rest = name[len(root):]
         a = self.args.get(name)
         exact = a is not None
@@ -4238,6 +4316,11 @@ class Frame(object):
                 if v is not None:
                     return [(True, v)]
                 return self.global_value(_norm_name(a['text']) + sfx)
+            if kd == 'none' and name in (rule_field(self.fb, 'default_ingressi') or {}):
+                # ingresso non collegato: vale il valore iniziale dell'interfaccia del blocco (non sempre FALSE)
+                return [(True, rule_field(self.fb, 'default_ingressi')[name])]
+            if kd == 'logic':
+                return [(True, Rt(self.tag + ':' + name))]
             if kd == 'none' and not os.environ.get('ZX3'):
                 # ingresso non collegato: resta il valore iniziale dell'istanza (FALSE / 0 / '')
                 dv = self.type_default(name)
@@ -4350,8 +4433,8 @@ class Frame(object):
             return None
         if isinstance(a, tuple):
             return self.parent.sym_of(a[2], depth + 1) if len(a) > 2 and self.parent is not None else None
-        if a['kind'] == 'none':
-            return ''
+        if a['kind'] in ('none', 'logic'):
+            return ''       # (logica: il riferimento allo schema non si ricava, avviso a parte)
         if a['kind'] in GLOBAL_KINDS or a['kind'] == 'local':
             sub = dict(a, text=a['text'] + name[len(root):])
             if a['kind'] in GLOBAL_KINDS:

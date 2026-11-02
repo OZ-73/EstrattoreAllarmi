@@ -14,7 +14,8 @@ import yaml
 
 NOME_AZIENDALE = 'regole_aziendali.yaml'
 RUOLI = ('attuatore', 'gestione', 'generico')
-CAMPI_BLOCCO = {'nome', 'ruolo', 'dati_config_escludono', 'richiede_uno_di', 'nota', 'chi', 'data', 'origine'}
+CAMPI_BLOCCO = {'nome', 'ruolo', 'dati_config_escludono', 'richiede_uno_di', 'statiche_iniziali_false',
+                'default_ingressi', 'nota', 'chi', 'data', 'origine'}
 GENERALI = {
     'false_su_segnale': ('promemoria', 'ignora'),
     'false_su_EN': ('blocco_bypassato', 'ignora'),
@@ -34,6 +35,10 @@ INTESTAZIONE = """\
 #                        (PosEV: i bit di Config dicono se il sensore c'e')
 #   richiede_uno_di: [V, K] -> se nessuno di questi ingressi e' collegato il blocco e' un segnaposto:
 #                        nessun allarme (es. CtrlK)
+#   statiche_iniziali_false: true -> le variabili statiche Bool non a ritenzione partono da FALSE
+#                        anche quando la prima lettura precede la scrittura nel blocco (RotK)
+#   default_ingressi: {Pin: true} -> valore degli ingressi non collegati, se diverso da FALSE (valore
+#                        iniziale dell'interfaccia del blocco)
 #   nota, chi, data: liberi, servono a ricordare perche' esiste la regola
 #
 # La prima voce che corrisponde vince; il file del progetto viene letto prima di questo.
@@ -55,6 +60,9 @@ PREDEFINITE = dict(
                    'Livell*', 'Pomp*', 'Carro*', 'Trasf*', 'ModuloTrasf*', 'Rotobar*', 'Scrubber*', 'Chiller*',
                    'Analog*', 'Strument*', 'Inverter*', 'Pesatura*'], ruolo='attuatore',
              nota='blocchi campo della galvanica, carri e trasferitori'),
+        dict(nome=['RotK*'], ruolo='attuatore', dati_config_escludono=True, statiche_iniziali_false=True,
+             default_ingressi=dict(ManStop=True, V=True, ConInd=True, AbiAll=True),
+             nota='nastri: Config = presenza di EDM, sensore di arresto, controllo V (non conta il collegamento)'),
         dict(nome=['CicloJB*', 'Servizi*', 'GestioneCiclo*'], ruolo='gestione', nota='blocchi di gestione'),
         dict(nome=['ManutenzionePredittiva*', 'PA_Singolo*'], ruolo='generico',
              nota='controlli su valori impostati / allarmi generici: sempre generabili (salvo FALSE)'),

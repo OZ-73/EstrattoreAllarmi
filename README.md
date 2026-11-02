@@ -29,6 +29,7 @@ Accanto all'exe c'è `regole_aziendali.yaml` (creato al primo avvio): dice per o
 - attuatore / gestione: se manca un collegamento fisico (sensore, feedback, ingresso) l'allarme o la variante non
   viene generato; i dati dei DB invece non lo tolgono (salvo `dati_config_escludono: true`, es. PosEV);
 - generico: allarme sempre generabile;
+- blocchi con word di configurazione (PosEV, RotK): `dati_config_escludono: true`, contano i bit di `Config` e non i collegamenti;
 - sempre: un FALSE sul segnale (promemoria) o sull'EN della chiamata (blocco bypassato) toglie l'allarme.
 
 Controllo ortografico: una parola rara molto simile a una frequente negli stessi testi (es. *Temperarure* /
