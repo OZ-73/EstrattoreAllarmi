@@ -1033,6 +1033,9 @@ def _scl_value(chain, level, name, notes=None, depth=0):
             pth = scl_ref_path(r['rhs'], lambda v: scl_value(chain, level, v, None, depth + 1))
             if pth and pth.split('.')[0] in DB_DBNAMES and not is_runtime_db(pth.split('.')[0]):
                 v = db_value(pth + rest)
+                if v is not None and DBVAL['off'] and DBVAL_VARIABLE(pth.split('.')[0], v):
+                    DBVAL.setdefault('roots', set()).add(pth + rest)
+                    return Rt('g:' + pth + rest)      # dato impostabile (HMI): controllo SIG senza il valore iniziale
                 if v is not None:
                     if notes is not None:
                         notes.append('%s = %s%s = %s (valore iniziale di %s)' % (name, pth, rest, v, db_image(pth.split('.')[0])[0]))
@@ -1068,7 +1071,9 @@ DEFAULT_RULES = dict(
              nota='Config = presenza dei sensori di posizione'),
         dict(nome=['CtrlK*'], ruolo='attuatore', richiede_uno_di=['V', 'K']),
         dict(nome=['AccMot*', 'AccInverter*', 'EVM*', 'MC_*'], ruolo='attuatore'),
-        dict(nome=['RegTemp*', 'Raddr*', 'Dosatric*', 'Coperchi*', 'Moviment*', 'MovT_*', 'GalvMov*', 'Ultrasuon*',
+        dict(nome=['RegTemp*'], ruolo='attuatore', statiche_false_nomi=['Simboli.Pres_*', 'MSG.AL_K*', 'MSG.AL_V*', 'MSG.AL_ErroreSondaAux', 'TON_RitCtrl*'],
+             nota='regolatori di temperatura: i Pres_* (simboli collegati) partono da FALSE'),
+        dict(nome=['Raddr*', 'Dosatric*', 'Coperchi*', 'Moviment*', 'MovT_*', 'GalvMov*', 'Ultrasuon*',
                    'Livell*', 'Pomp*', 'Carro*', 'Trasf*', 'ModuloTrasf*', 'Rotobar*', 'Scrubber*', 'Chiller*',
                    'Analog*', 'Strument*', 'Inverter*', 'Pesatura*'], ruolo='attuatore',
              nota='blocchi campo della galvanica, carri e trasferitori'),
@@ -1123,6 +1128,18 @@ def rule_field(fb, key):
         if key in r and any(fnmatch.fnmatchcase(nm, str(p_).lower()) for p_ in pats):
             return r[key]
     return None
+
+
+def static_false(fb, name=None):
+    """le statiche Bool non a ritenzione del blocco partono da FALSE: per tutto il blocco (statiche_iniziali_false)
+    oppure solo per i nomi indicati (statiche_false_nomi, es. Simboli.Pres_* del RegTemperatura)"""
+    if rule_field(fb, 'statiche_iniziali_false'):
+        return True
+    import fnmatch
+    pats = rule_field(fb, 'statiche_false_nomi')
+    if not pats:
+        return False
+    return name is None or any(fnmatch.fnmatchcase(name, p_) for p_ in pats)
 
 
 def is_actuator(fb):
@@ -1773,6 +1790,13 @@ def extract(path):
         if an:
             site = (ALARM_SITES.get((an.get('pos'), an.get('inst')))
                     or SCL_CALL_SITES.get((an.get('pos'), _norm_name(an.get('inst')))))
+        if site and cur and str(site.get('owner')).startswith('blocco#') and not str(cur).startswith('blocco#'):
+            # il sito arriva dalla compilazione del blocco senza nome (pos diverso): stessa numerazione delle
+            # istruzioni, quindi si riporta la chiave sul pos del blocco vero (altrimenti tutte le scritture del
+            # blocco risultano 'prima' della chiamata, comprese quelle dei rami successivi)
+            poss_ = {s_['key'][0] for s_ in BLOCK_STMTS.get(cur, [])}
+            if len(poss_) == 1 and site['key'][0] not in poss_:
+                site = dict(site, key=(next(iter(poss_)), site['key'][1]))
         SAT_WORK[0] = 400000
         CURRENT['not_activatable'] = False
         SIG_NEVER[0] = False
@@ -2557,7 +2581,7 @@ def build_gsn_inputs():
             return
         if a and a[0] == 'sym' and isinstance(a[1], dict) and a[1].get('kind') == 'local':
             acc.add(_norm_name(a[1]['text']).split('.')[0])
-        for x in a[1:]:
+        for x in a:         # (anche a[0]: l'elenco dei parametri di una funzione e' una tupla di coppie)
             if isinstance(x, tuple):
                 walk(x, acc, depth + 1)
     for blk, sts in BLOCK_STMTS.items():
@@ -2867,6 +2891,16 @@ def parse_scl(E, groups, heads):
                         if t_ in FC_NAMES and t_ != owner:
                             owner = t_
                             break
+        if owner and not str(owner).startswith('blocco#') and static_false(owner):
+            # sezione (I/O/S/D) e tipo delle variabili locali del blocco SCL: servono per i valori iniziali (statiche
+            # Bool = FALSE), per il primo ciclo e per le sovrapposizioni, come per i blocchi KOP
+            for s_ in syms.values():
+                if s_.tag in ('LocalTag', 'LocalStructuredTag') and s_.get('RefId'):
+                    e_ = g.get(int(s_.get('RefId')))
+                    if e_ and e_.get('kind') == 'InterfaceAccess' and e_.get('aol') and e_.get('path'):
+                        nm_ = '.'.join(e_['path'])
+                        if nm_ in ('LAppStr', 'LStrLen', 'LIndxIniNr', 'LIndxEndNr', 'FirstScan') or static_false(owner, nm_):
+                            BLOCK_IDENT.setdefault(owner, {}).setdefault(nm_, (e_['aol'], e_.get('sect')))
         if rs is not None:
             collect_scl_assigns(rs, owner)
             try:
@@ -4000,9 +4034,12 @@ def scl_compile(rs, owner, pos):
             elif si.startswith('IF'):
                 fold = st.find('Fold')
                 prev, cur = ('c', False), None
+                # le condizioni di IF/ELSIF si valutano all'ingresso dell'IF: le istruzioni scritte nel corpo (es.
+                # IF FirstScan THEN FirstScan := FALSE; ...) non devono cambiare il valore letto dalla condizione
+                entry = (pos, cnt[0] + 0.5)
                 for c in (fold if fold is not None else []):
                     if c.tag == 'Expression':
-                        cur = scl_ast(c)
+                        cur = ('at', entry, scl_ast(c))
                     elif c.tag == 'Statements':
                         if cur is not None:
                             g_ = ('and', guard, ('and', ('not', prev), cur))
@@ -4097,18 +4134,22 @@ class Frame(object):
             prev = self.read(name, INF, depth + 1)
             p_ = ('a', self.tag + ':primo ciclo')
             ini_ = self.initial(name, depth)
-            if ((os.environ.get('ZLATCH') or rule_field(self.fb, 'statiche_iniziali_false'))
+            if ((os.environ.get('ZLATCH') or static_false(self.fb, name))
                     and all(isinstance(x, Rt) and x.init for _, x in ini_)
+                    and name != 'FirstScan'
                     and self.type_default(name) is False
                     and (BLOCK_IDENT.get(self.fb, {}).get(name) or (None, None))[1] in ('S', 'D')):
                 ini_ = [(True, False)]       # statica Bool non a ritenzione: all'avvio vale FALSE
+            if name == 'FirstScan' and rule_field(self.fb, 'statiche_false_nomi') and all(isinstance(x, Rt) and x.init for _, x in ini_):
+                ini_ = [(True, True)]        # flag di primo ciclo: all'avvio vale TRUE
             v = A_norm([(F_and(p_, c), x) for c, x in ini_]
                        + [(F_and(F_not(p_), c), x) for c, x in prev])
         else:
             v = self.initial(name, depth)
             dead_set = False
-            if (rule_field(self.fb, 'statiche_iniziali_false') and all(isinstance(x, Rt) and x.init for _, x in v)
+            if (static_false(self.fb, name) and all(isinstance(x, Rt) and x.init for _, x in v)
                     and self.type_default(name) is False and name.split('.')[0] not in self.args
+                    and name != 'FirstScan'
                     and (BLOCK_IDENT.get(self.fb, {}).get(name) or (None, None))[1] in ('S', 'D')):
                 v = [(True, False)]          # statica Bool non a ritenzione: all'avvio vale FALSE
             for s_ in before:
@@ -4245,7 +4286,7 @@ class Frame(object):
                     out.append((c, x))
             return out
         later = sub(False)
-        if not later or not all(isinstance(x, Rt) and x.init and x.label == own for _, x in later):
+        if not later or not all((isinstance(x, Rt) and x.init and x.label == own) or (x is False and bool(rule_field(self.fb, 'statiche_false_nomi'))) for _, x in later):
             return None            # scritta anche nei cicli normali
         first = [(c, x) for c, x in sub(True) if not (isinstance(x, Rt) and x.label == own)]
         if not first or any(isinstance(x, Rt) for _, x in first):
@@ -4626,6 +4667,8 @@ class Frame(object):
         t = ast[0]
         if depth > 80:
             return ('a', 'profondita')
+        if t == 'at':
+            return self.cond(ast[2], ast[1], depth + 1)
         if t == 'c':
             return bool(ast[1]) if not isinstance(ast[1], Rt) else ('a', ast[1].label)
         if t == 'and':
