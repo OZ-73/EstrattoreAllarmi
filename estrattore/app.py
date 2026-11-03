@@ -430,8 +430,9 @@ class App(tk.Tk):
                 righe.append(riga)
                 extra.append(dict(prio=a.get('priority') or 0))
         self.t_all.riempi(righe, extra=extra)
+        n_id, n_al = report.conta(self.ris.documentati)
         self.lbl_n.config(text='%d messaggi' % len(righe))
-        self.nb.tab(self.tab_all, text='Allarmi (%d)' % len(self.ris.documentati))
+        self.nb.tab(self.tab_all, text='Allarmi (%d ID · %d allarmi)' % (n_id, n_al))
 
     def mostra_controlli(self):
         if not self.ris:

@@ -175,6 +175,15 @@ def all_texts(a):
     return [v['text'] for v in vs] if vs else [a.get('text') or '']
 
 
+def conta(allarmi):
+    """(ID distinti, allarmi reali): da un ID possono nascere piu' allarmi (varianti ON/OFF, posizioni...)"""
+    ids, n = set(), 0
+    for a in allarmi:
+        ids.add((a.get('cpu'), a.get('number')) if a.get('number') is not None else (a.get('cpu'), a.get('instance')))
+        n += len(all_texts(a))
+    return len(ids), n
+
+
 def checks_of(a):
     """[(codice, gravita', testo dell'avviso)] per un allarme richiamato e generabile"""
     out = []
@@ -467,7 +476,7 @@ def esporta_excel(path, ris, lingue, verificati=None, confronto=None, progetto='
     ] + [('Regole: %s' % regole.descrizione(f), False) for f in file_regole] + [
         ('CPU: %s' % ', '.join(ris.data.get('cpus', [])), False),
         ('', False),
-        ('Allarmi documentati (richiamati e generabili): %d' % len(ris.documentati), False),
+        ('Allarmi documentati (richiamati e generabili): %d ID, %d allarmi reali' % conta(ris.documentati), False),
         ('Allarmi o varianti non generabili (collegamenti mancanti): %d' % len(ris.non_generati), False),
         ('Riserve (istanze non richiamate dal programma): %d' % len(ris.riserve), False),
         ('', False),
