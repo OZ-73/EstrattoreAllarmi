@@ -1876,6 +1876,14 @@ def extract(path):
                         # solo i valori possibili quando l'allarme scatta
                         ia_ = [(c_, v_) for c_, v_ in ia if F_sat(F_and(CURRENT['sig'], c_), 2000)]
                         ia = ia_ or ia
+                    if ia and len(ia) > 1 and any(isinstance(v_, Rt) for _, v_ in ia):
+                        # campo numerico (Decimal/FloatingPoint...) con valore runtime tra le alternative: le costanti
+                        # sono solo valori di default di Temp non assegnate (es. LTemperatura = 0 senza sonda valida);
+                        # nessuna variante, resta il segnaposto
+                        f_ = (CURRENT.get('sd_fmt') or '').lower()
+                        if f_ and 'string' not in f_ and 'char' not in f_:
+                            ia = [(c_, v_) for c_, v_ in ia if isinstance(v_, Rt)]
+                            warn.append('SD_%s: valore numerico di default (costante) ignorato, resta il valore runtime' % m.group(1))
                     if ia:
                         tl_ = _tl_of_sd(eff, int(m.group(1)))
                         if tl_ is not None:
