@@ -1031,7 +1031,7 @@ def _scl_value(chain, level, name, notes=None, depth=0):
         rest = name[len(base):]
         for r in [r for r in SCL_ASSIGNS.get((fb, base), []) if not r['cond']] or SCL_ASSIGNS.get((fb, base), []):
             pth = scl_ref_path(r['rhs'], lambda v: scl_value(chain, level, v, None, depth + 1))
-            if pth and pth.split('.')[0] in DB_DBNAMES:
+            if pth and pth.split('.')[0] in DB_DBNAMES and not is_runtime_db(pth.split('.')[0]):
                 v = db_value(pth + rest)
                 if v is not None:
                     if notes is not None:
@@ -1894,6 +1894,12 @@ def extract(path):
                                 except ValueError:
                                     return False
                                 return any(lo <= v_ <= hi for lo, hi, _t, _x in tlists.get(tl_, []))
+                            if vals_ and tlists.get(tl_) and any(_inlist(v_) for v_ in vals_) \
+                                    and any(v_ == 0 and not isinstance(v_, bool) and not _inlist(v_) for v_ in vals_):
+                                # 0 = operazione riuscita (valore di default): non e' un messaggio d'errore dell'elenco
+                                ia = [(c_, v_) for c_, v_ in ia if not (v_ == 0 and not isinstance(v_, bool) and not _inlist(v_))]
+                                vals_ = [v_ for _, v_ in ia if not isinstance(v_, Rt)]
+                                warn.append('SD_%s: valore 0 (operazione riuscita) escluso: non e\' un errore dell\'elenco' % m.group(1))
                             if vals_ and tlists.get(tl_) and not any(_inlist(v_) for v_ in vals_):
                                 # (elenco vuoto: nessun valore puo' esserci, l'incoerenza resta visibile)
                                 # valore calcolato assente dall'elenco: probabile numero calcolato a runtime
@@ -2806,6 +2812,16 @@ def scl_eval(el, lookup, depth=0):
     return v
 
 
+# DB di stato dell'impianto (scritti dal programma): il valore iniziale non e' un dato, resta runtime.
+# Dati macchina (DBM, DBM_Campo, cDBM...) e costanti restano valori iniziali.
+DB_RUNTIME = ('DB_Impianto', 'DBr_Impianto')
+
+
+def is_runtime_db(root):
+    root = (root or '').split('[')[0]
+    return root in DB_RUNTIME
+
+
 def parse_scl(E, groups, heads):
     calls = []
     for m in SCL_RE.finditer(E):
@@ -2835,7 +2851,9 @@ def parse_scl(E, groups, heads):
         if best is None:
             continue
         g = _view(groups, best)
-        if score(g) < 0.9 * len(need):
+        # funzioni (FC) con valore di ritorno: le tabelle di identificatori possono essere incomplete, ma le
+        # assegnazioni del valore di ritorno e le condizioni usano i nomi nel codice
+        if score(g) < (0.5 if owner in FC_NAMES else 0.9) * len(need):
             continue
         rs = root.find('RootStatements')
         if rs is not None and FC_NAMES:
@@ -2984,6 +3002,11 @@ def build_model(E):
     hl = block_heads(E)
     FC_NAMES.clear()
     FC_NAMES.update(h[1] for h in hl if h[2] and str(h[2]).startswith('FC'))
+    # funzioni richiamate in SCL (Sub SI="FC"): l'intestazione del blocco non sempre e' leggibile (Software Unit)
+    for m_ in re.finditer(rb'<Sub UId="\d+" SI="FC" SyId="\d+" ODN="([^"]*)"', E):
+        n_ = m_.group(1).decode('utf-8', 'replace').replace('&quot;', '').replace('"', '').replace('#', '').strip()
+        if re.fullmatch(r'[A-Za-z_][A-Za-z0-9_]*', n_):
+            FC_NAMES.add(n_)
     BLOCK_OWN.clear()
     _BLOCK_NAME_CACHE.clear()
     BLOCK_OWN.update(block_own_ids(E, hl))
@@ -4276,7 +4299,7 @@ class Frame(object):
                 if any(not isinstance(x, Rt) for _, x in v):
                     return v
         root = text.split('.')[0]
-        if root in DB_DBNAMES:
+        if root in DB_DBNAMES and not is_runtime_db(root):
             v = db_value(text)
             if v is not None:
                 if DBVAL['off'] and DBVAL_VARIABLE(root, v):
@@ -4517,7 +4540,15 @@ class Frame(object):
                     return vs[0][1]
                 return None
             v = scl_eval(ast[1], lookup)
-            return [(True, v if v is not None else Rt('espressione'))]
+            if v is None:
+                # espressione non valutabile: simbolo proprio (a stesso testo, stesso simbolo); un simbolo unico per tutte
+                # le espressioni fa risultare in contraddizione condizioni diverse (X e NOT Y)
+                try:
+                    lab_ = 'espressione:%x' % (hash(ET.tostring(ast[1])) & 0xffffffff)
+                except Exception:
+                    lab_ = 'espressione:%x' % id(ast[1])
+                return [(True, Rt(lab_))]
+            return [(True, v)]
         return [(True, Rt('?' + str(t)))]
 
     def fn(self, name, pins, idx, depth):
