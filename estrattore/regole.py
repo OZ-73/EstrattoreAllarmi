@@ -171,22 +171,78 @@ def percorso_progetto(zap_path):
 
 
 # ---------------------------------------------------------------------------------------------- lettura
-def _scrivi_nuovo(path, dati, intestazione=INTESTAZIONE):
+def _scrivi_nuovo(path, dati, intestazione=INTESTAZIONE, versione=False):
     with open(path, 'w', encoding='utf-8') as f:
         f.write(intestazione + '\n')
+        if versione:
+            yaml.safe_dump(dict(versione_predefiniti=VERSIONE_PREDEFINITI), f)
+            f.write('\n')
         yaml.safe_dump(dict(generali=dati.get('generali', {})), f, allow_unicode=True, sort_keys=False)
         f.write('\n')
         yaml.safe_dump(dict(blocchi=dati.get('blocchi', [])), f, allow_unicode=True, sort_keys=False,
                        default_flow_style=None, width=110)
 
 
+VERSIONE_PREDEFINITI = 2        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
+
+
+def _nomi(b):
+    n = b.get('nome') or []
+    return {str(x).lower() for x in ([n] if isinstance(n, str) else n)}
+
+
+def aggiorna_aziendale(path):
+    """porta il file aziendale creato da una versione precedente allo stato dei predefiniti, senza toccare quello che
+    l'utente ha scritto: aggiunge le voci mancanti (prima della prima voce che le comprende) e i campi mancanti alle
+    voci con gli stessi nomi (es. le tabelle 'allarmi'). Una sola volta per versione (campo versione_predefiniti);
+    prima di scrivere salva una copia .bak. Ritorna True se il file e' stato modificato."""
+    try:
+        with open(path, encoding='utf-8') as f:
+            testo = f.read()
+        d = yaml.safe_load(testo) or {}
+        if not isinstance(d, dict) or int(d.get('versione_predefiniti') or 0) >= VERSIONE_PREDEFINITI:
+            return False
+        voci = [dict(b) for b in (d.get('blocchi') or []) if isinstance(b, dict)]
+        for dflt in PREDEFINITE['blocchi']:
+            uguali = [b for b in voci if _nomi(b) == _nomi(dflt)]
+            if uguali:
+                for k, v in dflt.items():
+                    uguali[0].setdefault(k, v)
+                continue
+            gia = set().union(*[_nomi(b) for b in voci]) if voci else set()
+            nuovi = [n for n in dflt['nome'] if n.lower() not in gia]      # (un nome gia' presente non va ripetuto)
+            if not nuovi:
+                continue
+            voce = dict(dflt, nome=nuovi)
+            pos = next((i for i, b in enumerate(voci)
+                        if any(fnmatch.fnmatchcase(n.lower(), p_) for n in nuovi for p_ in _nomi(b))), len(voci))
+            voci.insert(pos, voce)
+        d['blocchi'] = voci
+        d['versione_predefiniti'] = VERSIONE_PREDEFINITI
+        shutil.copyfile(path, path + '.bak')
+        intest = ''.join(r for r in testo.splitlines(True) if r.startswith('#') or not r.strip())
+        intest = intest.split('\ngenerali')[0].rstrip() + '\n'
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(intest + '\n')
+            yaml.safe_dump(dict(versione_predefiniti=VERSIONE_PREDEFINITI), f)
+            f.write('\n')
+            yaml.safe_dump(dict(generali=d.get('generali') or {}), f, allow_unicode=True, sort_keys=False)
+            f.write('\n')
+            yaml.safe_dump(dict(blocchi=voci), f, allow_unicode=True, sort_keys=False, default_flow_style=None, width=110)
+        return True
+    except (OSError, ValueError, yaml.YAMLError):
+        return False
+
+
 def crea_aziendale_se_manca():
     p = percorso_aziendale()
     if not os.path.exists(p):
         try:
-            _scrivi_nuovo(p, PREDEFINITE)
+            _scrivi_nuovo(p, PREDEFINITE, versione=True)
         except OSError:
             return None
+    else:
+        aggiorna_aziendale(p)
     return p
 
 
