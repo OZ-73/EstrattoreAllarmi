@@ -60,7 +60,9 @@ PREDEFINITE = dict(
     generali=dict(false_su_segnale='promemoria', false_su_EN='blocco_bypassato', blocchi_sconosciuti='chiedi'),
     blocchi=[
         dict(nome=['PosEV*'], ruolo='attuatore',
-             nota='Config = presenza dei sensori di posizione; Pos2 = riposo'),
+             allarmi={'AL_Contemp': dict(richiede=['XPos1', 'XPos2']),
+                      'AL_CtrlMov': dict(uno_di=['XPos1', 'XPos2'])},
+             nota='sensori di posizione: contano i pin XPos1/XPos2 collegati (non i bit di Config)'),
         dict(nome=['CtrlK*'], ruolo='attuatore', richiede_uno_di=['V', 'K'],
              nota='senza V ne K collegati e\' un segnaposto: nessun allarme'),
         dict(nome=['AccMot*', 'AccInverter*', 'EVM*', 'MC_*'], ruolo='attuatore'),
