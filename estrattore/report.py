@@ -122,11 +122,11 @@ _PAROLA = re.compile(r'[A-Za-zÀ-ÿ]{5,}')
 
 
 def controllo_ortografico(allarmi, accettate=()):
-    """[(allarme, testo dell'avviso)]: una segnalazione per parola sospetta e lingua.
+    """[(allarme, testo dell'avviso)]: una segnalazione per parola sospetta e lingua, ripetuta per ogni allarme che la contiene.
     Una parola e' sospetta se non e' nei dizionari e somiglia (1-2 lettere, stessa iniziale, non solo la desinenza) a
     una parola piu' frequente negli stessi testi: almeno 1,5 volte se quella e' nel dizionario (Poseriore /
     Posteriore), almeno 3 volte se e' anch'essa un termine tecnico (Temperarure / Temperature)."""
-    conta, primo = {}, {}
+    conta, primo, dove = {}, {}, {}
     for a in allarmi:
         vs = a.get('variants') or [dict(texts_by_language=a.get('texts_by_language') or {}, text=a.get('text'))]
         for v in vs:
@@ -141,6 +141,8 @@ def controllo_ortografico(allarmi, accettate=()):
                     k = (lang[:2].lower(), w.lower())
                     conta[k] = conta.get(k, 0) + 1
                     primo.setdefault(k, (a, lang, w))
+                    if all(x is not a for x in dove.setdefault(k, [])):
+                        dove[k].append(a)
     per_lingua = {}
     for (l, w), n in conta.items():
         per_lingua.setdefault(l, {})[w] = n
@@ -165,7 +167,8 @@ def controllo_ortografico(allarmi, accettate=()):
                     best = (v, m)
             if best:
                 a, lang, orig = primo[(l, w)]
-                out.append((a, 'Parola «%s» (%s, %d volte): forse «%s» (%d volte)?' % (orig, lang, n, best[0], best[1])))
+                msg = 'Parola «%s» (%s, %d volte): forse «%s» (%d volte)?' % (orig, lang, n, best[0], best[1])
+                out.extend((x, msg) for x in dove[(l, w)])
     return out
 
 
