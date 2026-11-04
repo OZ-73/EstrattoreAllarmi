@@ -2059,7 +2059,7 @@ def extract(path):
                         if v_['owner'] == b_:
                             v_['owner'] = cur
                 FRAME_CACHE.clear()
-        an = alarm_nets_cpu.get((cur, parts[-1], r.get('cpu_obj'))) or alarm_nets.get((cur, parts[-1]))
+        an = alarm_nets.get((cur, parts[-1]))
         if an is None and cur and parts[-1] not in LEAF_PRIMARI:
             # tabella di identificatori ambigua: il nome dell'allarme e' quello di una lettura alternativa della rete
             an = alarm_nets_alt_cpu.get((cur, parts[-1], r.get('cpu_obj'))) or alarm_nets_alt.get((cur, parts[-1]))
