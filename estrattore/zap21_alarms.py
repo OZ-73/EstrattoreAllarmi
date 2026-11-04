@@ -3004,6 +3004,15 @@ def parse_scl(E, groups, heads):
         if best is None:
             continue
         g = _view(groups, best)
+        if score(g) < 0.9 * len(need):
+            # il gruppo con piu' riferimenti propri puo' non essere quello giusto: la vista fusa dei gruppi vicini
+            # (come in uso) di un altro gruppo puo' contenerli tutti (es. PA_V_Rotobarili in Ga1900)
+            for gi_ in sorted(range(len(groups)), key=lambda gi: -score(groups[gi]))[:80]:
+                g_ = _view(groups, gi_)
+                if score(g_) > score(g):
+                    best, g = gi_, g_
+                    if score(g) >= len(need):
+                        break
         # funzioni (FC) con valore di ritorno: le tabelle di identificatori possono essere incomplete, ma le
         # assegnazioni del valore di ritorno e le condizioni usano i nomi nel codice
         if score(g) < (0.5 if owner in FC_NAMES else 0.9) * len(need):
