@@ -42,6 +42,9 @@ Chiave = fine del nome istanza dell'allarme; `richiede` (tutti gli ingressi coll
 - **Livelli**: LivelliRabbocco/RabbAna dagli ingressi/uscite collegati, dati macchina ignorati.
 - **Dosatrice / Rotobarile**: come CtrlK (V, K); serbatoio vuoto sempre attivo.
 - **Coperchi** (nuovo 04/11): due aperture (`XApertura`, `XAperturaB`, come PosEV), una chiusura (`XChiusura`; `XChiusuraB` non esiste); `AL_K` come CtrlK (uno tra V e K; nessuno = elettrovalvola, niente allarme); i tipi di coperchio nei testi vengono da `cDBM_Campo`.
+- **Scrubber** (05/11): `AG_Emergenza` richiede `EmergenzaOk`, `AL_LivMin` richiede `LivMin_Serbatoio`, `AL_TMaxRabb` richiede `LivRabb_Serbatoio`, `AL_AvariaDrv` richiede `DriveOK`; `AL_K_Aspir/Pompa/Pompa_Aux` come CtrlK (V/K della rispettiva utenza, variante per `LNrAllarmeK` 0 = V, 1-2 = K). Possibile errore nel blocco: `AL_VOff_Pompa` usa `Simboli.Pres_Vaspir` invece di `Pres_Vpompa`. Negli esempi (Ga1900, SLB) lo Scrubber è bypassato con FALSE sulla chiamata, quindi non genera nulla.
+- **Chiller** (05/11): blocco di comunicazione con strutture IN/OUT; `AL_Link`, `AL_Marcia` (comando ≠ stato con link ok), `AL_Avaria` dipendono solo dai dati scambiati: ruolo `generico`, sempre generati (prima `AL_Marcia` risultava a torto non attivabile).
+- **Raddrizzatore**: tutti gli allarmi sempre attivi, usa il numero vasca già risolto; nessuna tabella necessaria.
 - **Inverter**: numero istanza da `NrElencoIstanze`; codice errore = segnaposto `Err_Code`.
 
 ## 6. App e controlli
@@ -53,8 +56,8 @@ Chiave = fine del nome istanza dell'allarme; `richiede` (tutti gli ingressi coll
 Ga1900 ~1620 allarmi richiamati; SLB2500 247; Comipont 52; OMB2600 111 (tutti risolti, 0 fuori elenco). Il 04/11 il confronto prima/dopo di Dove+Coperchi non ha cambiato altri campi su nessun progetto.
 
 ## 8. Aperto
-- Tabelle degli altri blocchi (Chiller, Scrubber, Raddrizzatore…).
-- Testi Off/On dei Coperchi da verificare; Reg[1]/StazioneCS.
+- Verifica dello Scrubber su un progetto dove sia richiamato (negli esempi è bypassato).
+- Reg[1]/StazioneCS.
 - Hack residuo `statiche_false_nomi` per `Simboli.Pres_*`, `MSG.AL_K*`, `MSG.AL_V*`, `MSG.AL_ErroreSondaAux` (TON_RitCtrl già tolto).
 - Numero di rete = ordine reale dei segmenti TIA (oggi non mostrato).
 - Allarmi senza percorso: restano solo blocchi senza cartella/unità (da confermare con Oscar su un esempio, es. `Campo_Scrubber` Ga1900, `Campo_Trasferitori` SLB).

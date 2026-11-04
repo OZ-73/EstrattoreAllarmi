@@ -118,6 +118,17 @@ PREDEFINITE = dict(
                       'AL_DiscrAp': dict(richiede=['XApertura', 'XAperturaB']),
                       'AL_K': dict(uno_di=['V', 'K'], varianti={5: {0: ['V'], 1: ['K'], 2: ['K']}})},
              nota='coperchi vasca: due sensori di apertura (XApertura, XAperturaB, come PosEV); V/K come CtrlK (se nessuno dei due e\' collegato il coperchio e\' una elettrovalvola); W_CondAp/W_CondCh sempre attivi'),
+        dict(nome=['Scrubber*'], ruolo='attuatore',
+             allarmi={'AG_Emergenza': dict(richiede=['EmergenzaOk']),
+                      'AL_LivMin': dict(richiede=['LivMin_Serbatoio']),
+                      'AL_TMaxRabb': dict(richiede=['LivRabb_Serbatoio']),
+                      'AL_AvariaDrv': dict(richiede=['DriveOK']),
+                      'AL_K_Aspir': dict(uno_di=['V_Aspirazione', 'K_Aspirazione'], varianti={2: {0: ['V_Aspirazione'], 1: ['K_Aspirazione'], 2: ['K_Aspirazione']}}),
+                      'AL_K_Pompa': dict(uno_di=['V_Pompa', 'K_Pompa'], varianti={2: {0: ['V_Pompa'], 1: ['K_Pompa'], 2: ['K_Pompa']}}),
+                      'AL_K_Pompa_Aux': dict(uno_di=['V_Pompa_Aux', 'K_Pompa_Aux'], varianti={2: {0: ['V_Pompa_Aux'], 1: ['K_Pompa_Aux'], 2: ['K_Pompa_Aux']}})},
+             nota='scrubber: emergenza, livello minimo, rabbocco, drive e salvamotore (V)/teleruttore (K) delle tre utenze solo se il relativo ingresso e\' collegato'),
+        dict(nome=['Chiller*'], ruolo='generico',
+             nota='chiller: blocco di comunicazione (strutture IN/OUT con la macchina): allarmi di collegamento, mancata esecuzione comandi e avaria dipendono solo dai dati scambiati, quindi sempre generati'),
         dict(nome=['Raddr*', 'Dosatric*', 'Coperchi*', 'Moviment*', 'MovT_*', 'GalvMov*', 'Ultrasuon*',
                    'Livell*', 'Pomp*', 'Carro*', 'Trasf*', 'ModuloTrasf*', 'Rotobar*', 'Scrubber*', 'Chiller*',
                    'Analog*', 'Strument*', 'Inverter*', 'Pesatura*'], ruolo='attuatore',
@@ -214,7 +225,7 @@ def _scrivi_nuovo(path, dati, intestazione=INTESTAZIONE, versione=False):
                        default_flow_style=None, width=110)
 
 
-VERSIONE_PREDEFINITI = 10        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
+VERSIONE_PREDEFINITI = 11        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
 
 
 def _nomi(b):
