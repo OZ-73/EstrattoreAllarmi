@@ -1195,6 +1195,7 @@ def load_verified(path):
 CALLS_ALL = []
 SRV_USED = {}
 OWNER_MULTI = set()   # (blocco, 'Arr[n]') richiami di elementi di array di multi-istanze riconosciuti nelle reti
+COSTANTI = {}   # costanti utente incontrate nel codice (nome -> valore), es. NumVasche
 CURRENT = {}   # contesto dell'allarme in corso di composizione (es. nome CPU per $$CpuName$$)
 
 
@@ -1606,6 +1607,7 @@ def lang_name(lc):
 
 def extract(path):
     QUESTIONS.clear()
+    COSTANTI.clear()
     NETWORKS.clear()
     CALL_NET.clear()
     d = load_plf(path)
@@ -2265,7 +2267,7 @@ def extract(path):
                                   plang['source'] if plang else 'testi (lingue del progetto non trovate)'),
                 editing_language=lang_name(plang['editing']) if plang and plang.get('editing') else None,
                 inactive_text_languages=[lang_name(l) for l in sorted(text_lcids - proj_lcids)],
-                alarms=out)
+                costanti=dict(COSTANTI), alarms=out)
 
 
 # =========================================================================== modello di chiamate
@@ -2486,6 +2488,11 @@ def operand_text(e):
         return dict(kind='const', text=str(e.get('value')), value=e.get('value'), ctype=e.get('ctype'))
     if k in ('NamedValue', 'GlobalConstant', 'UserConstant') and e.get('value') is not None:
         # costante utente (es. CarManip_DisSal = 2001)
+        try:
+            if e.get('name'):
+                COSTANTI[e['name']] = int(str(e['value']).strip("'"))
+        except ValueError:
+            pass
         return dict(kind='const', text=e.get('name') or str(e.get('value')), value=e.get('value'),
                     ctype=e.get('ctype'), constname=e.get('name'))
     if k == 'GlobalAccess':
