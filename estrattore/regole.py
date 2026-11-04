@@ -14,7 +14,7 @@ import yaml
 
 NOME_AZIENDALE = 'regole_aziendali.yaml'
 RUOLI = ('attuatore', 'gestione', 'generico')
-CAMPI_BLOCCO = {'nome', 'ruolo', 'dati_config_escludono', 'richiede_uno_di', 'statiche_iniziali_false', 'statiche_false_nomi',
+CAMPI_BLOCCO = {'nome', 'ruolo', 'dati_config_escludono', 'richiede_uno_di', 'statiche_iniziali_false', 'statiche_false_nomi', 'allarmi_da_uscite',
                 'default_ingressi', 'nota', 'chi', 'data', 'origine'}
 GENERALI = {
     'false_su_segnale': ('promemoria', 'ignora'),
@@ -39,6 +39,8 @@ INTESTAZIONE = """\
 #                        anche quando la prima lettura precede la scrittura nel blocco (RotK)
 #   statiche_false_nomi: elenco di nomi (con *) delle sole statiche Bool che partono da FALSE
 #                        (RegTemperatura: Simboli.Pres_*, MSG.AL_K*, MSG.AL_V*, MSG.AL_ErroreSondaAux, TON_RitCtrl*)
+#   allarmi_da_uscite: {parte finale del nome allarme: uscita} -> l'allarme esiste solo se l'uscita del
+#                        blocco e' collegata (LivelliRabbocco: W_RabbBloc -> QRabbocco)
 #   default_ingressi: {Pin: true} -> valore degli ingressi non collegati, se diverso da FALSE (valore
 #                        iniziale dell'interfaccia del blocco)
 #   nota, chi, data: liberi, servono a ricordare perche' esiste la regola
@@ -58,6 +60,9 @@ PREDEFINITE = dict(
         dict(nome=['CtrlK*'], ruolo='attuatore', richiede_uno_di=['V', 'K'],
              nota='senza V ne K collegati e\' un segnaposto: nessun allarme'),
         dict(nome=['AccMot*', 'AccInverter*', 'EVM*', 'MC_*'], ruolo='attuatore'),
+        dict(nome=['LivelliRabbocco*', 'LivelliRabbAna*'], ruolo='attuatore',
+             allarmi_da_uscite={'W_RabbBloc': 'QRabbocco', 'W_SvuotBloc': 'QSvuotamento'},
+             nota="tempo massimo di rabbocco/svuotamento solo se l'uscita corrispondente e' collegata"),
         dict(nome=['RegTemp*'], ruolo='attuatore', statiche_false_nomi=['Simboli.Pres_*', 'MSG.AL_K*', 'MSG.AL_V*', 'MSG.AL_ErroreSondaAux', 'TON_RitCtrl*'],
              nota='regolatori di temperatura: i Pres_* (simboli collegati) partono da FALSE'),
         dict(nome=['Raddr*', 'Dosatric*', 'Coperchi*', 'Moviment*', 'MovT_*', 'GalvMov*', 'Ultrasuon*',
