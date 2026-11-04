@@ -1453,6 +1453,24 @@ def _collegati(chain):
         return []
 
 
+def _config_posizioni(chain, site):
+    """PosEV: sensori di posizione previsti dalla parola di configurazione (bit oXPos1Pr/oXPos2Pr): {'1': bool|None, ...}.
+    Serve solo al controllo di coerenza con i pin XPos1/XPos2 collegati (None = bit non determinabile)"""
+    try:
+        if not chain or not site or not str(chain[-1][0] or '').split('.')[-1].lower().startswith('posev'):
+            return None
+        fr = frames_for_chain(chain)
+        if fr is None:
+            return None
+        out = {}
+        for k in '12':
+            v = fr.read('Conf.oXPos%sPr' % k, site['key'])
+            out[k] = v[0][1] if len(v) == 1 and isinstance(v[0][1], bool) else None
+        return out
+    except Exception:
+        return None
+
+
 def _vasche_livello(cur, instance):
     """vasche coperte da un controllo livelli (LivelliRabbocco/LivelliRabbAna): da NrVasca e NumVascheSucc dei dati"""
     try:
@@ -2213,7 +2231,8 @@ def extract(path):
             text_template=tpl, text=text, variants=variants, override=bool(over),
             values={str(k): v['text'] for k, v in sorted(sds.items())},
             texts_by_language=by_lang, warnings=warn, location=_location(chain, cur, an),
-            ingressi=_inputs(chain), collegati=_collegati(chain), vasche_livello=_vasche_livello(cur, r['name'])))
+            ingressi=_inputs(chain), collegati=_collegati(chain), vasche_livello=_vasche_livello(cur, r['name']),
+            config_posizioni=_config_posizioni(chain, site)))
     out.sort(key=lambda x: (x['cpu'] or '', x['number'] is None, x['number']))
     domande = sorted(QUESTIONS.values(), key=lambda q: q['blocco'].lower())
     return dict(domande=domande, perimetro='allarmi di programma; esclusi allarmi di sistema, degli oggetti tecnologici e automatici S7-GRAPH',
