@@ -1067,7 +1067,7 @@ def DBVAL_VARIABLE(root, v):
 #   generico: allarme sempre generabile (tranne FALSE sul segnale o sull'EN della chiamata)
 DEFAULT_RULES = dict(
     blocchi=[
-        dict(nome=['PosEV*'], ruolo='attuatore', dati_config_escludono=True,
+        dict(nome=['PosEV*'], ruolo='attuatore',
              nota='Config = presenza dei sensori di posizione'),
         dict(nome=['CtrlK*'], ruolo='attuatore', richiede_uno_di=['V', 'K']),
         dict(nome=['AccMot*', 'AccInverter*', 'EVM*', 'MC_*'], ruolo='attuatore'),
@@ -1080,7 +1080,7 @@ DEFAULT_RULES = dict(
                    'Livell*', 'Pomp*', 'Carro*', 'Trasf*', 'ModuloTrasf*', 'Rotobar*', 'Scrubber*', 'Chiller*',
                    'Analog*', 'Strument*', 'Inverter*', 'Pesatura*'], ruolo='attuatore',
              nota='blocchi campo della galvanica, carri e trasferitori'),
-        dict(nome=['RotK*'], ruolo='attuatore', dati_config_escludono=True, statiche_iniziali_false=True,
+        dict(nome=['RotK*'], ruolo='attuatore', statiche_iniziali_false=True,
              nota='nastri: Config = presenza di EDM, sensore di arresto, controllo V (non conta il collegamento)',
              default_ingressi=dict(ManStop=True, V=True, ConInd=True, AbiAll=True)),
         dict(nome=['CicloJB*', 'Servizi*', 'GestioneCiclo*'], ruolo='gestione'),
