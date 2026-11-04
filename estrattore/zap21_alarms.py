@@ -1071,6 +1071,9 @@ DEFAULT_RULES = dict(
              nota='Config = presenza dei sensori di posizione'),
         dict(nome=['CtrlK*'], ruolo='attuatore', richiede_uno_di=['V', 'K']),
         dict(nome=['AccMot*', 'AccInverter*', 'EVM*', 'MC_*'], ruolo='attuatore'),
+        dict(nome=['LivelliRabbocco*', 'LivelliRabbAna*'], ruolo='attuatore',
+             allarmi_da_uscite={'W_RabbBloc': 'QRabbocco', 'W_SvuotBloc': 'QSvuotamento'},
+             nota='tempo massimo di rabbocco/svuotamento solo se l\'uscita corrispondente e\' collegata'),
         dict(nome=['RegTemp*'], ruolo='attuatore', statiche_false_nomi=['Simboli.Pres_*', 'MSG.AL_K*', 'MSG.AL_V*', 'MSG.AL_ErroreSondaAux', 'TON_RitCtrl*'],
              nota='regolatori di temperatura: i Pres_* (simboli collegati) partono da FALSE'),
         dict(nome=['Raddr*', 'Dosatric*', 'Coperchi*', 'Moviment*', 'MovT_*', 'GalvMov*', 'Ultrasuon*',
@@ -1821,6 +1824,13 @@ def extract(path):
         segnaposto_ = bool(req_ and chain and len(chain[-1]) > 1 and isinstance(chain[-1][1], dict)
                            and not any((chain[-1][1].get(p_) or {}).get('kind') not in (None, 'none', 'Address')
                                        for p_ in req_))
+        # allarmi che dipendono dal collegamento di un'uscita del blocco (es. LivelliRabbocco: tempo massimo di
+        # rabbocco/svuotamento solo se QRabbocco/QSvuotamento sono collegate)
+        for suf_, pin_ in (rule_field(cur, 'allarmi_da_uscite') or {}).items():
+            if (parts[-1] or '').endswith('_' + suf_) and chain and len(chain[-1]) > 1 and isinstance(chain[-1][1], dict) \
+                    and (chain[-1][1].get(pin_) or {}).get('kind') in (None, 'none', 'Address'):
+                segnaposto_ = True
+                req_ = [pin_]
         if RULES['generali'].get('false_su_EN') == 'ignora':
             bypass_ = False
         if RULES['generali'].get('false_su_segnale') == 'ignora' and not bypass_:
@@ -1833,7 +1843,7 @@ def extract(path):
         elif segnaposto_ and not os.environ.get('ZNOSIGNEVER'):
             SIG_NEVER[0] = True
             bypass_ = True       # (stesso trattamento: nessun altro motivo da aggiungere)
-            warn.append('blocco segnaposto: nessuno degli ingressi %s collegato' % ', '.join(req_))
+            warn.append('blocco segnaposto: nessuno dei collegamenti %s presente' % ', '.join(req_))
         warn.extend(CURRENT['extra_warn'])
         if SIG_NEVER[0]:
             # solo avviso finche' la regola non e' verificata (Ga1900: RegTemp NoCondRaff, ManutenzionePredittiva)
