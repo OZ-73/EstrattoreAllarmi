@@ -1196,6 +1196,8 @@ def load_verified(path):
 CALLS_ALL = []
 SRV_USED = {}
 DOVE_OWNER = {}      # id(argomenti della chiamata) -> blocco da mostrare nella colonna Dove (chiamata trovata come riserva)
+OWNER_CONTS = {}      # blocco -> software (CPU) che ne contengono una copia
+OWNER_MULTI_CPU = set()   # (blocco, 'Arr[n]', software)
 OWNER_MULTI = set()   # (blocco, 'Arr[n]') richiami di elementi di array di multi-istanze riconosciuti nelle reti
 COSTANTI = {}   # costanti utente incontrate nel codice (nome -> valore), es. NumVasche
 CURRENT = {}   # contesto dell'allarme in corso di composizione (es. nome CPU per $$CpuName$$)
@@ -1660,6 +1662,15 @@ def extract(path):
             by_db[c['inst']] = c
             fb_of_db[c['inst']] = c['callee']
 
+    for c_ in calls:
+        c_['cont'] = block_cont(E, c_['pos']) if c_.get('pos') is not None and c_.get('owner') else None
+    OWNER_CONTS.clear()
+    for c_ in multi_all:
+        if c_.get('cont') is not None:
+            OWNER_CONTS.setdefault(c_['owner'], set()).add(c_['cont'])
+    multi_cpu = {(c_['owner'], c_['inst'], c_.get('cont')): c_ for c_ in multi_all}
+    OWNER_MULTI_CPU.clear()
+    OWNER_MULTI_CPU.update((c_['owner'], c_['inst'], c_.get('cont')) for c_ in multi_all if c_.get('inst') and '[' in str(c_['inst']))
     CALLS_ALL[:] = calls
     UNNAMED_USED.clear()
     INST_INDEX.clear()
@@ -1769,11 +1780,14 @@ def extract(path):
                       if not (k_ + 1 < len(parts_walk) and parts_walk[k_ + 1].startswith(p + '['))]
         called = db in by_db
         for k_p, p in enumerate(parts_walk):
-            c = multi.get((cur, p))
+            cpu_c = r.get('cpu_obj')
+            has_copy_ = cpu_c is not None and cpu_c in OWNER_CONTS.get(cur, ())
+            c = multi_cpu.get((cur, p, cpu_c)) if has_copy_ else multi.get((cur, p))
+            _ok = lambda v: cpu_c is None or v.get('cont') is None or v['cont'] == cpu_c
             if c is not None and k_p == len(parts_walk) - 1 and (c['callee'], parts[-1]) not in alarm_nets:
                 # ultima istanza: se un'altra chiamata con lo stesso nome richiama il blocco che dichiara l'allarme,
                 # vale quella (nomi uguali in tabelle di identificatori vicine)
-                alt_ = [v for v in multi_all if v['inst'] == p and (v['callee'], parts[-1]) in alarm_nets]
+                alt_ = [v for v in multi_all if v['inst'] == p and (v['callee'], parts[-1]) in alarm_nets and _ok(v)]
                 if len({v['callee'] for v in alt_}) == 1:
                     warn.append('chiamata %s: scelta quella di %s (tipo %s) invece di %s'
                                 % (p, alt_[0]['owner'], alt_[0]['callee'], c['callee']))
@@ -1784,7 +1798,7 @@ def extract(path):
                 # isolata attribuita a un blocco estraneo (Ga1900: Reg[4] in StazioneCS). Non valgono i blocchi
                 # che richiamano a loro volta molti elementi dello stesso array (altra CPU, copia di biblioteca)
                 base_ = p.split('[')[0]
-                cands = [v for v in multi_all if v['inst'] == p and v['owner'] != cur
+                cands = [v for v in multi_all if v['inst'] == p and v['owner'] != cur and _ok(v)
                          and not str(v['owner']).startswith('blocco#')
                          and sum(1 for (o2, i2) in OWNER_MULTI if o2 == v['owner'] and i2.split('[')[0] == base_) < 3]
                 if len({v['callee'] for v in cands}) == 1:
@@ -1795,7 +1809,7 @@ def extract(path):
                         DOVE_OWNER[id(c['args'])] = cur
             elif not c:
                 # riserva: proprietario della rete non riconosciuto -> unica chiamata con questo nome di istanza
-                cands = [v for v in multi_all if v['inst'] == p]
+                cands = [v for v in multi_all if v['inst'] == p and _ok(v)]
                 if len(cands) > 1 and db:
                     # piu' chiamate con lo stesso nome: si sceglie quella i cui argomenti citano il DB (FL2, St10, ...)
                     toks = [t for t in re.split(r'[_.]', db) if t and t.upper() != 'DB']
@@ -1841,6 +1855,15 @@ def extract(path):
             # o copie di biblioteca gli stessi nomi All[n] compaiono in blocchi diversi)
             caller = next((el[2] for el in chain if len(el) > 3 and el[3] == p), None)
             if caller and not str(caller).startswith('blocco#') and any(o_ == caller for (o_, i_) in OWNER_MULTI):
+                cpu_u = r.get('cpu_obj')
+                if cpu_u is not None and cpu_u in OWNER_CONTS.get(caller, ()):
+                    # copia del blocco nella CPU dell'allarme: contano solo le sue reti
+                    if (caller, p, cpu_u) in OWNER_MULTI_CPU:
+                        return True
+                    base_u = p.split('[')[0]
+                    if sum(1 for (o3, i3, c3) in OWNER_MULTI_CPU if o3 == caller and c3 == cpu_u
+                           and i3.split('[')[0] == base_u) >= 3:
+                        return False
                 if (caller, p) in OWNER_MULTI:
                     return True
                 # rete non riconosciuta dal parser KOP: vale la tabella ident, se nessun altro blocco richiama
@@ -2462,6 +2485,32 @@ def block_name_by_id(E, oid):
                     nm = x.group(2)[:x.group(1)[0] - 1].decode()
     _BLOCK_NAME_CACHE[oid] = nm
     return nm
+
+
+_BLOCK_CONT_CACHE = {}
+_OBJ_HDR_RE = re.compile(rb'\xff.{32}.{2,4}.\x10.\x00(....)\x00{4}', re.S)
+
+
+def block_cont(E, pos):
+    """software (CPU) che contiene il blocco a cui appartiene il documento in pos; None se non ricavabile.
+    Lo stesso blocco (stesso nome) puo' esistere in piu' CPU con codice diverso (Allarmi_BOOL in Ga1900)."""
+    try:
+        ids = [i for i in doc_parent_ids(E, pos) if block_name_by_id(E, i)]
+        if not ids:
+            return None
+        bid = ids[-1]
+        if bid in _BLOCK_CONT_CACHE:
+            return _BLOCK_CONT_CACHE[bid]
+        res = None
+        m = re.search(rb'\xff.{32}.{2,4}.\x10.\x00' + re.escape(U32.pack(bid)) + rb'\x00{4}', E, re.S)
+        if m:
+            nx = _OBJ_HDR_RE.search(E, m.end())
+            end = min(nx.start() if nx else m.end() + 20000, m.start() + 20000)
+            res = next((x[2] for x in refs_in(E, m.start(), end) if x[0] == 3 and x[1] == 0x1c), None)
+        _BLOCK_CONT_CACHE[bid] = res
+        return res
+    except Exception:
+        return None
 
 
 def doc_owner(E, pos, heads):
