@@ -1072,9 +1072,25 @@ DEFAULT_RULES = dict(
         dict(nome=['CtrlK*'], ruolo='attuatore', richiede_uno_di=['V', 'K']),
         dict(nome=['AccMot*', 'AccInverter*', 'EVM*', 'MC_*'], ruolo='attuatore'),
         dict(nome=['LivelliRabbocco*', 'LivelliRabbAna*'], ruolo='attuatore',
-             allarmi_da_uscite={'W_RabbBloc': 'QRabbocco', 'W_SvuotBloc': 'QSvuotamento'},
+             allarmi={'W_RabbBloc': dict(richiede=['QRabbocco']), 'W_SvuotBloc': dict(richiede=['QSvuotamento'])},
              nota='tempo massimo di rabbocco/svuotamento solo se l\'uscita corrispondente e\' collegata'),
-        dict(nome=['RegTemp*'], ruolo='attuatore', statiche_false_nomi=['Simboli.Pres_*', 'MSG.AL_K*', 'MSG.AL_V*', 'MSG.AL_ErroreSondaAux', 'TON_RitCtrl*'],
+        dict(nome=['Pompa', 'Pompa_*'], ruolo='attuatore',
+             allarmi={'AL_K': dict(uno_di=['V', 'K'], varianti={4: {0: ['V'], 1: ['K'], 2: ['K']}}),
+                      'AL_KVent': dict(uno_di=['V_Vent', 'K_Vent'], varianti={4: {0: ['V_Vent'], 1: ['K_Vent'], 2: ['K_Vent']}}),
+                      'PO_AL_Flux': dict(richiede=['FlussostatoOK']),
+                      'AG_Emerg': dict(richiede=['EmergenzaOK'])},
+             nota='pompe: salvamotore (V), feedback (K), ventilazione, flussostato ed emergenza solo se collegati'),
+        dict(nome=['RegTemp*'], ruolo='attuatore',
+             allarmi={'AL_ErroreSonda': dict(richiede=['SondaTemp']),
+                      'AL_ErroreSondaAux': dict(richiede=['SondaTempAux']),
+                      'AL_LimDiffSonde': dict(richiede=['SondaTemp', 'SondaTempAux']),
+                      'W_CtrlDiffSonde': dict(richiede=['SondaTemp', 'SondaTempAux']),
+                      'AL_KRiscald': dict(uno_di=['V_Riscaldamento', 'K_Riscaldamento']),
+                      'AL_KRiscaldAux': dict(uno_di=['V_RiscaldamentoAux', 'K_RiscaldamentoAux']),
+                      'AL_KRaffred': dict(uno_di=['V_Raffreddamento', 'K_Raffreddamento']),
+                      'AL_KVent1': dict(uno_di=['V_Ventilazione1', 'K_Ventilazione1']),
+                      'AL_KVent2': dict(uno_di=['V_Ventilazione2', 'K_Ventilazione2'])},
+             statiche_false_nomi=['Simboli.Pres_*', 'MSG.AL_K*', 'MSG.AL_V*', 'MSG.AL_ErroreSondaAux', 'TON_RitCtrl*'],
              nota='regolatori di temperatura: i Pres_* (simboli collegati) partono da FALSE'),
         dict(nome=['Raddr*', 'Dosatric*', 'Coperchi*', 'Moviment*', 'MovT_*', 'GalvMov*', 'Ultrasuon*',
                    'Livell*', 'Pomp*', 'Carro*', 'Trasf*', 'ModuloTrasf*', 'Rotobar*', 'Scrubber*', 'Chiller*',
@@ -1176,6 +1192,46 @@ def _sd_score(blk, an):
     tg |= {t.split('.')[0] for (o, t) in SCL_ASSIGNS if o == blk}
     return sum(1 for pin, op in an['args'].items() if re.fullmatch(r'SD_\d+', pin) and op.get('kind') == 'local'
                and _norm_name(op['text']).split('.')[0] in tg)
+
+
+def _pin_collegato(pins, p):
+    return (pins.get(p) or {}).get('kind') not in (None, 'none', 'Address')
+
+
+def _spec_allarme(fb, nome):
+    """voce della tabella 'allarmi' delle regole per l'allarme (corrispondenza sul suffisso del nome)"""
+    tab = rule_field(fb, 'allarmi') or {}
+    for suf, spec in tab.items():
+        if (nome or '').endswith('_' + suf):
+            return spec
+    return None
+
+
+def _filtra_varianti_tabella(chain, fb, nome, sds, warn):
+    """varianti per valore del discriminante (SD_n): tenute solo se i pin indicati sono collegati"""
+    spec = _spec_allarme(fb, nome)
+    pins = chain[-1][1] if chain and len(chain[-1]) > 1 and isinstance(chain[-1][1], dict) else None
+    if not spec or pins is None or not spec.get('varianti'):
+        return
+    for sd_n, mappa in spec['varianti'].items():
+        op = sds.get(int(sd_n))
+        if not op or op.get('kind') != 'alts':
+            continue
+        def ok(a):
+            v = a.get('value')
+            if a.get('kind') != 'const' or isinstance(v, bool):
+                return True
+            req = mappa.get(v, mappa.get(str(v)))
+            return req is None or any(_pin_collegato(pins, p_) for p_ in req)
+        keep = [a for a in op['alts'] if ok(a)]
+        if len(keep) < len(op['alts']):
+            if keep:
+                op['alts'] = keep
+                warn.append('varianti escluse dalla tabella degli allarmi: pin %s non collegati'
+                            % '/'.join(sorted({p_ for q_ in mappa.values() for p_ in q_ if not _pin_collegato(pins, p_)})))
+            else:
+                warn.append('tabella degli allarmi: nessuna variante con pin collegati')
+                CURRENT['not_activatable'] = True
 
 
 def _drop_absent_positions(chain, site, sds, warn):
@@ -1851,13 +1907,22 @@ def extract(path):
         segnaposto_ = bool(req_ and chain and len(chain[-1]) > 1 and isinstance(chain[-1][1], dict)
                            and not any((chain[-1][1].get(p_) or {}).get('kind') not in (None, 'none', 'Address')
                                        for p_ in req_))
-        # allarmi che dipendono dal collegamento di un'uscita del blocco (es. LivelliRabbocco: tempo massimo di
-        # rabbocco/svuotamento solo se QRabbocco/QSvuotamento sono collegate)
-        for suf_, pin_ in (rule_field(cur, 'allarmi_da_uscite') or {}).items():
-            if (parts[-1] or '').endswith('_' + suf_) and chain and len(chain[-1]) > 1 and isinstance(chain[-1][1], dict) \
-                    and (chain[-1][1].get(pin_) or {}).get('kind') in (None, 'none', 'Address'):
+        # tabella degli allarmi del blocco (regole): l'allarme esiste solo se i pin indicati sono collegati
+        #   richiede = tutti i pin; uno_di = almeno uno. (varianti: vedi piu' sotto)
+        pins_ = chain[-1][1] if chain and len(chain[-1]) > 1 and isinstance(chain[-1][1], dict) else None
+        spec_ = _spec_allarme(cur, parts[-1])
+        if spec_ and pins_ is not None:
+            ign_ = sorted({p_ for p_ in (spec_.get('richiede', []) + spec_.get('uno_di', [])
+                                         + [x_ for m_ in (spec_.get('varianti') or {}).values() for q_ in m_.values() for x_ in q_])
+                           if p_ not in pins_})
+            if ign_:
+                warn.append('tabella degli allarmi: pin %s inesistenti nel blocco (regola da aggiornare)' % ', '.join(ign_))
+            miss_ = [p_ for p_ in spec_.get('richiede', []) if not _pin_collegato(pins_, p_)]
+            if spec_.get('uno_di') and not any(_pin_collegato(pins_, p_) for p_ in spec_['uno_di']):
+                miss_ += spec_['uno_di']
+            if miss_:
                 segnaposto_ = True
-                req_ = [pin_]
+                req_ = miss_
         if RULES['generali'].get('false_su_EN') == 'ignora':
             bypass_ = False
         if RULES['generali'].get('false_su_segnale') == 'ignora' and not bypass_:
@@ -2052,6 +2117,7 @@ def extract(path):
         if site and sds:
             sds_full = {k_: (dict(v_, alts=list(v_['alts'])) if v_.get('kind') == 'alts' else v_) for k_, v_ in sds.items()}
             _drop_absent_positions(chain, site, sds, warn)
+            _filtra_varianti_tabella(chain, cur, parts[-1], sds, warn)
         CURRENT['cpu'] = cpu_names.get(r.get('cpu_obj'))
         tpl, fields = eff.get(base_lc, (None, {}))
         text = fill_template(tpl, fields, sds, tlists, base_lc) if tpl is not None else None
