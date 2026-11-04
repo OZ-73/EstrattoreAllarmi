@@ -64,7 +64,8 @@ PREDEFINITE = dict(
                       'AL_CtrlMov': dict(uno_di=['XPos1', 'XPos2'])},
              nota='sensori di posizione: contano i pin XPos1/XPos2 collegati (non i bit di Config)'),
         dict(nome=['CtrlK*'], ruolo='attuatore', richiede_uno_di=['V', 'K'],
-             nota='senza V ne K collegati e\' un segnaposto: nessun allarme'),
+             allarmi={'AL_V': dict(richiede=['V']), 'AL_KOff': dict(richiede=['K']), 'AL_KOn': dict(richiede=['K'])},
+             nota='V = controllo del salvamotore, K = controllo del teleruttore: AL_V e AL_KOff/AL_KOn solo se collegati; W_Spento dipende da PowerON e condizioni di marcia, quindi resta sempre attivo'),
         dict(nome=['AccMot*', 'AccInverter*', 'EVM*', 'MC_*'], ruolo='attuatore'),
         dict(nome=['LivelliRabbocco*', 'LivelliRabbAna*'], ruolo='attuatore',
              allarmi={'W_RabbBloc': dict(richiede=['QRabbocco']), 'W_SvuotBloc': dict(richiede=['QSvuotamento'])},
@@ -183,7 +184,7 @@ def _scrivi_nuovo(path, dati, intestazione=INTESTAZIONE, versione=False):
                        default_flow_style=None, width=110)
 
 
-VERSIONE_PREDEFINITI = 2        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
+VERSIONE_PREDEFINITI = 3        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
 
 
 def _nomi(b):
