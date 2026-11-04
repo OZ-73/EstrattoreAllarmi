@@ -27,6 +27,7 @@ CATEGORIES = [
     ('rif_incrociato', 'Stesso riferimento su posizioni diverse dello stesso blocco', 1, None),
     ('ingresso_non_sorvegliato', 'Sensore collegato ma nessun allarme generato lo sorveglia', 1, None),
     ('testo_duplicato', 'Stesso testo in allarmi di blocchi diversi', 2, None),
+    ('traduzioni', 'Testi non tradotti in una lingua del progetto (scheda Traduzioni mancanti)', 2, None),
     ('ortografia', 'Possibile errore di battitura nel testo', 2, None),
     ('collegamento_hmi', 'Nome scritto in una struttura HMI che il blocco non usa', 1,
      lambda w: w.startswith('collegamento HMI')),
@@ -303,14 +304,17 @@ class Risultato(object):
             if a.get('fb_alarm') != 'Pompa' or not (a.get('instance') or '').endswith('Pompa_PA_W_NoLiv'):
                 continue
             m = re.match(r'NrVasca = (\d+)', (a.get('values') or {}).get('2') or '')
+            nmax = (self.data.get('costanti') or {}).get('NumVasche')
             if not m or int(m.group(1)) < 1 or ik_p(a) in visti_p:
                 continue
+            if nmax and int(m.group(1)) > nmax:
+                continue        # numero oltre #NumVasche: segnaposto speciale per assegnare i nomi alle pompe
             visti_p.add(ik_p(a))
             if {'LivExtStart', 'LivExtStop'} & set(a.get('collegati') or []) or (a.get('cpu'), int(m.group(1))) in coperte:
                 continue
-            res.setdefault(id(a), []).append(('livello_pompa', 2, 'Pompa associata alla vasca %s: nessun ingresso livello '
-                                              'esterno collegato e nessun controllo livelli (LivelliRabbocco/LivelliRabbAna) '
-                                              'richiamato per questa vasca' % m.group(1)))
+            res.setdefault(id(a), []).append(('livello_pompa', 2, 'Pompa associata alla vasca %s: la pompa non ha ingressi '
+                                              'livello collegati e la vasca non ha nessun controllo livelli associato '
+                                              '(LivelliRabbocco/LivelliRabbAna)' % m.group(1)))
         # feedback collegati su uscite non collegate (dimenticanza). Un'uscita senza feedback e' normale: puo' essere una EV
         visti_u = set()
         for a in doc:

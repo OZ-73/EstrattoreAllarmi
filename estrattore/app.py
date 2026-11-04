@@ -194,6 +194,9 @@ class App(tk.Tk):
         self.mostra_ver = tk.BooleanVar(value=True)
         ttk.Checkbutton(bar, text='Mostra i verificati', variable=self.mostra_ver,
                         command=self.mostra_controlli).pack(side='left', padx=12)
+        self.nascosti = set()      # categorie di avvisi disattivate (filtro temporaneo)
+        self.btn_tipi = ttk.Button(bar, text='Tipi di avviso…', command=self.scegli_tipi)
+        self.btn_tipi.pack(side='left')
         self.lbl_ctr = ttk.Label(bar, text='')
         self.lbl_ctr.pack(side='right')
         gr = lambda r, x: x.get('grav') or 9
@@ -437,20 +440,55 @@ class App(tk.Tk):
     def mostra_controlli(self):
         if not self.ris:
             return
-        self.ctr = [c for c in self.ris.controlli(self.verificati) if self.mostra_ver.get() or not c['verificato']]
+        self.ctr = [c for c in self.ris.controlli(self.verificati)
+                    if (self.mostra_ver.get() or not c['verificato']) and c['codice'] not in self.nascosti]
         self.t_ctr.riempi([(report.GRAVITA[c['gravita']], c['categoria'], c['cpu'], c['numero'], c['istanza'],
                             c['avviso'], 'sì' if c['verificato'] else '', c['nota'], c['dove']) for c in self.ctr],
                           tags=['ok' if c['verificato'] else 'g%d' % c['gravita'] for c in self.ctr],
                           extra=[dict(grav=c['gravita']) for c in self.ctr])
-        tutti = self.ris.controlli(self.verificati)
+        tutti = [c for c in self.ris.controlli(self.verificati) if c['codice'] not in self.nascosti]
         aperti = sum(1 for c in tutti if not c['verificato'])
-        self.lbl_ctr.config(text='%d avvisi, %d da verificare' % (len(tutti), aperti))
+        self.lbl_ctr.config(text='%d avvisi, %d da verificare%s' % (len(tutti), aperti,
+                            (' (%d tipi nascosti)' % len(self.nascosti)) if self.nascosti else ''))
+        self.btn_tipi.config(text='Tipi di avviso…' + (' *' if self.nascosti else ''))
         self.nb.tab(self.tab_ctr, text='Controlli (%d)' % aperti)
+
+    def scegli_tipi(self):
+        """finestra per attivare/disattivare le categorie di avvisi mostrate nei Controlli"""
+        if not self.ris:
+            return
+        conta = {}
+        for c in self.ris.controlli(self.verificati):
+            conta[c['codice']] = conta.get(c['codice'], 0) + 1
+        conta['traduzioni'] = sum(len(v) for v in self.ris.traduzioni().values())
+        w = tk.Toplevel(self)
+        w.title('Tipi di avviso')
+        w.transient(self)
+        vars_ = {}
+        for cod, desc, grav, _f in report.CATEGORIES:
+            v = tk.BooleanVar(value=cod not in self.nascosti)
+            vars_[cod] = v
+            ttk.Checkbutton(w, text='%s  (%d)' % (desc, conta.get(cod, 0)), variable=v).pack(anchor='w', padx=12, pady=1)
+
+        def applica():
+            self.nascosti = {cod for cod, v in vars_.items() if not v.get()}
+            w.destroy()
+            self.mostra_controlli()
+            self.mostra_traduzioni()
+
+        def tutti(si):
+            for v in vars_.values():
+                v.set(si)
+        bt = ttk.Frame(w)
+        bt.pack(fill='x', padx=12, pady=8)
+        ttk.Button(bt, text='Tutti', command=lambda: tutti(True)).pack(side='left')
+        ttk.Button(bt, text='Nessuno', command=lambda: tutti(False)).pack(side='left', padx=4)
+        ttk.Button(bt, text='Applica', command=applica).pack(side='right')
 
     def mostra_traduzioni(self):
         if not self.ris:
             return
-        tr = self.ris.traduzioni()
+        tr = {} if 'traduzioni' in self.nascosti else self.ris.traduzioni()
         righe = []
         for l in self.lingue():
             for a in sorted(tr.get(l, []), key=lambda a: (a.get('cpu') or '', a.get('number') or 0)):

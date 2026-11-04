@@ -1102,6 +1102,8 @@ DEFAULT_RULES = dict(
                       'AL_KVent2': dict(uno_di=['V_Ventilazione2', 'K_Ventilazione2'])},
              statiche_false_nomi=['Simboli.Pres_*', 'MSG.AL_K*', 'MSG.AL_V*', 'MSG.AL_ErroreSondaAux', 'TON_RitCtrl*'],
              nota='regolatori di temperatura: i Pres_* (simboli collegati) partono da FALSE'),
+        dict(nome=['Inverter*'], ruolo='attuatore', segnaposto_valori=dict(LErrorCode='Err_Code'),
+             nota='inverter: il codice errore (elenco di testi) e\' un valore runtime, nel testo compare come Err_Code'),
         dict(nome=['Raddr*', 'Dosatric*', 'Coperchi*', 'Moviment*', 'MovT_*', 'GalvMov*', 'Ultrasuon*',
                    'Livell*', 'Pomp*', 'Carro*', 'Trasf*', 'ModuloTrasf*', 'Rotobar*', 'Scrubber*', 'Chiller*',
                    'Analog*', 'Strument*', 'Inverter*', 'Pesatura*'], ruolo='attuatore',
@@ -1193,6 +1195,7 @@ def load_verified(path):
 CALLS_ALL = []
 SRV_USED = {}
 OWNER_MULTI = set()   # (blocco, 'Arr[n]') richiami di elementi di array di multi-istanze riconosciuti nelle reti
+COSTANTI = {}   # costanti utente incontrate nel codice (nome -> valore), es. NumVasche
 CURRENT = {}   # contesto dell'allarme in corso di composizione (es. nome CPU per $$CpuName$$)
 
 
@@ -1353,6 +1356,10 @@ def _uniq(xs):
 def render_field(info, op, tlists, tl_id, lang=None):
     k = op['kind']
     dom = info.get('domain')
+    if k == 'default':
+        for nm_, lab_ in (CURRENT.get('segnaposto_valori') or {}).items():
+            if str(op.get('text') or '').startswith(nm_):
+                return lab_
     if (k != 'const' and 'string' in (info.get('format') or '').lower() and not os.environ.get('ZDOTSREF')
             and re.match(r'L?AppStr', str(op.get('text') or ''))):
         # riferimento allo schema non ricavabile: niente '...' (regola di Oscar), campo vuoto
@@ -1600,6 +1607,7 @@ def lang_name(lc):
 
 def extract(path):
     QUESTIONS.clear()
+    COSTANTI.clear()
     NETWORKS.clear()
     CALL_NET.clear()
     d = load_plf(path)
@@ -1875,7 +1883,15 @@ def extract(path):
                             v_['owner'] = cur
                 FRAME_CACHE.clear()
         an = alarm_nets.get((cur, parts[-1]))
-        if an is None:
+        blocco_leggibile_ = (bool(cur) and not any(w_.startswith('chiamata') and 'non trovata in' in w_ for w_ in warn)
+                             and (any(o_ == cur for (o_, i_) in alarm_nets)
+                                  or any(v_['owner'] == cur for v_ in SCL_CALL_SITES.values())))
+        if blocco_leggibile_ and an is None:
+            # il blocco e' leggibile e non contiene la rete: se la rete trovata altrove e' di un blocco di nome
+            # non imparentato (AccMot dichiarato in Pesatura) l'allarme e' dichiarato ma mai richiamato
+            own_ = {str(o_).lower() for (o_, i_) in alarm_nets if i_ == parts[-1] and o_}
+            blocco_leggibile_ = bool(own_) and not any(o_ in str(cur).lower() or str(cur).lower() in o_ for o_ in own_)
+        if an is None and not blocco_leggibile_:
             cands = [v for (o, i), v in alarm_nets.items() if i == parts[-1]]
             sigs = {tuple(sorted((k, x['text']) for k, x in v['args'].items() if x['kind'] != 'none')) for v in cands}
             if cands and len(sigs) == 1:
@@ -1925,6 +1941,7 @@ def extract(path):
         # i dati dei DB non tolgono l'allarme, salvo i bit di configurazione dei PosEV (= presenza dei sensori)
         rule_ = rule_for(cur)
         CURRENT['dbval_fallback'] = not rule_field(cur, 'dati_config_escludono')
+        CURRENT['segnaposto_valori'] = rule_field(cur, 'segnaposto_valori') or {}
         CURRENT['latch_check'] = is_actuator(cur)
         CURRENT['latch_used'] = False
         # blocco usato come segnaposto: nessuno degli ingressi richiesti collegato (es. CtrlK senza V ne' K)
@@ -2090,7 +2107,11 @@ def extract(path):
                     sds[int(m.group(1))] = ro
         else:
             if not CURRENT.get('srv'):        # servizi: l'uso si decide dalla regola dei comandi .Inc/.Start
-                warn.append('rete Program_Alarm %s non trovata in %s' % (parts[-1], cur))
+                if blocco_leggibile_:
+                    warn.append('allarme dichiarato nel blocco %s ma mai richiamato nel suo codice (non puo\' scattare)' % cur)
+                    CURRENT['not_activatable'] = True
+                else:
+                    warn.append('rete Program_Alarm %s non trovata in %s' % (parts[-1], cur))
         if CURRENT.get('acc_dead') and act_ and not os.environ.get('ZNOSIGNEVER'):
             CURRENT['not_activatable'] = True
             warn.append("non attivabile: nessuna delle condizioni che compongono il numero dell'allarme puo' "
@@ -2253,7 +2274,7 @@ def extract(path):
                                   plang['source'] if plang else 'testi (lingue del progetto non trovate)'),
                 editing_language=lang_name(plang['editing']) if plang and plang.get('editing') else None,
                 inactive_text_languages=[lang_name(l) for l in sorted(text_lcids - proj_lcids)],
-                alarms=out)
+                costanti=dict(COSTANTI), alarms=out)
 
 
 # =========================================================================== modello di chiamate
@@ -2474,6 +2495,11 @@ def operand_text(e):
         return dict(kind='const', text=str(e.get('value')), value=e.get('value'), ctype=e.get('ctype'))
     if k in ('NamedValue', 'GlobalConstant', 'UserConstant') and e.get('value') is not None:
         # costante utente (es. CarManip_DisSal = 2001)
+        try:
+            if e.get('name'):
+                COSTANTI[e['name']] = int(str(e['value']).strip("'"))
+        except ValueError:
+            pass
         return dict(kind='const', text=e.get('name') or str(e.get('value')), value=e.get('value'),
                     ctype=e.get('ctype'), constname=e.get('name'))
     if k == 'GlobalAccess':
