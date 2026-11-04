@@ -1359,7 +1359,7 @@ def render_field(info, op, tlists, tl_id, lang=None):
     if k == 'default':
         for nm_, lab_ in (CURRENT.get('segnaposto_valori') or {}).items():
             if str(op.get('text') or '').startswith(nm_):
-                return '<%s>' % lab_
+                return lab_
     if (k != 'const' and 'string' in (info.get('format') or '').lower() and not os.environ.get('ZDOTSREF')
             and re.match(r'L?AppStr', str(op.get('text') or ''))):
         # riferimento allo schema non ricavabile: niente '...' (regola di Oscar), campo vuoto
@@ -1883,11 +1883,13 @@ def extract(path):
                             v_['owner'] = cur
                 FRAME_CACHE.clear()
         an = alarm_nets.get((cur, parts[-1]))
-        blocco_leggibile_ = bool(cur) and any(o_ == cur for (o_, i_) in alarm_nets)
+        blocco_leggibile_ = (bool(cur) and not any(w_.startswith('chiamata') and 'non trovata in' in w_ for w_ in warn)
+                             and (any(o_ == cur for (o_, i_) in alarm_nets)
+                                  or any(v_['owner'] == cur for v_ in SCL_CALL_SITES.values())))
         if blocco_leggibile_ and an is None:
             # il blocco e' leggibile e non contiene la rete: se la rete trovata altrove e' di un blocco di nome
             # non imparentato (AccMot dichiarato in Pesatura) l'allarme e' dichiarato ma mai richiamato
-            own_ = {o_.lower() for (o_, i_) in alarm_nets if i_ == parts[-1] and o_}
+            own_ = {str(o_).lower() for (o_, i_) in alarm_nets if i_ == parts[-1] and o_}
             blocco_leggibile_ = bool(own_) and not any(o_ in str(cur).lower() or str(cur).lower() in o_ for o_ in own_)
         if an is None and not blocco_leggibile_:
             cands = [v for (o, i), v in alarm_nets.items() if i == parts[-1]]
