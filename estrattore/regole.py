@@ -49,7 +49,20 @@ INTESTAZIONE = """\
 #                        iniziale dell'interfaccia del blocco)
 #   nota, chi, data: liberi, servono a ricordare perche' esiste la regola
 #
-# La prima voce che corrisponde vince; il file del progetto viene letto prima di questo.
+# Esempio (CtrlK): AL_V esiste solo se V e' collegato; AL_KOff solo se K e' collegato; ogni altro
+# allarme del blocco resta deciso dal motore:
+#   - nome: [CtrlK*]
+#     ruolo: attuatore
+#     allarmi:
+#       AL_V: {richiede: [V]}
+#       AL_KOff: {richiede: [K]}
+# La chiave di "allarmi" e' la fine del nome dell'istanza dell'allarme (CtrlK_PA_AL_KOff -> AL_KOff);
+# i pin sono i nomi dei parametri del blocco. Un pin che non esiste nel blocco genera un avviso
+# sull'allarme. Dopo ogni modifica premi "Rileggi il progetto".
+#
+# Per ogni campo vale la prima voce che corrisponde al blocco e lo definisce; il file del progetto
+# viene letto prima di questo. Le voci nuove dei predefiniti vengono aggiunte da sole a questo file
+# quando cambiano (salvo copia di sicurezza .bak); le tue modifiche non vengono sovrascritte.
 # "generali":
 #   false_su_segnale: promemoria (segnale collegato a FALSE -> allarme non generato) | ignora
 #   false_su_EN:      blocco_bypassato (FALSE sull'abilitazione della chiamata) | ignora
@@ -184,7 +197,7 @@ def _scrivi_nuovo(path, dati, intestazione=INTESTAZIONE, versione=False):
                        default_flow_style=None, width=110)
 
 
-VERSIONE_PREDEFINITI = 3        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
+VERSIONE_PREDEFINITI = 4        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
 
 
 def _nomi(b):
@@ -221,8 +234,7 @@ def aggiorna_aziendale(path):
         d['blocchi'] = voci
         d['versione_predefiniti'] = VERSIONE_PREDEFINITI
         shutil.copyfile(path, path + '.bak')
-        intest = ''.join(r for r in testo.splitlines(True) if r.startswith('#') or not r.strip())
-        intest = intest.split('\ngenerali')[0].rstrip() + '\n'
+        intest = INTESTAZIONE.rstrip() + '\n'      # (la guida in testa al file si aggiorna con i predefiniti)
         with open(path, 'w', encoding='utf-8') as f:
             f.write(intest + '\n')
             yaml.safe_dump(dict(versione_predefiniti=VERSIONE_PREDEFINITI), f)
