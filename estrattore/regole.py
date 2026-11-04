@@ -38,7 +38,7 @@ INTESTAZIONE = """\
 #   statiche_iniziali_false: true -> le variabili statiche Bool non a ritenzione partono da FALSE
 #                        anche quando la prima lettura precede la scrittura nel blocco (RotK)
 #   statiche_false_nomi: elenco di nomi (con *) delle sole statiche Bool che partono da FALSE
-#                        (RegTemperatura: Simboli.Pres_*, MSG.AL_K*, MSG.AL_V*, MSG.AL_ErroreSondaAux, TON_RitCtrl*)
+#                        (RegTemperatura: Simboli.Pres_*, MSG.AL_K*, MSG.AL_V*, MSG.AL_ErroreSondaAux)
 #   allarmi: tabella per allarme, chiave = parte finale del nome dell'allarme (es. AL_KRiscald):
 #                        richiede: [pin] -> l'allarme esiste solo se TUTTI i pin sono collegati
 #                        uno_di:   [pin] -> esiste solo se ALMENO UNO e' collegato
@@ -108,7 +108,7 @@ PREDEFINITE = dict(
                       'AL_KRaffred': dict(uno_di=['V_Raffreddamento', 'K_Raffreddamento']),
                       'AL_KVent1': dict(uno_di=['V_Ventilazione1', 'K_Ventilazione1']),
                       'AL_KVent2': dict(uno_di=['V_Ventilazione2', 'K_Ventilazione2'])},
-             statiche_false_nomi=['Simboli.Pres_*', 'MSG.AL_K*', 'MSG.AL_V*', 'MSG.AL_ErroreSondaAux', 'TON_RitCtrl*'],
+             statiche_false_nomi=['Simboli.Pres_*', 'MSG.AL_K*', 'MSG.AL_V*', 'MSG.AL_ErroreSondaAux'],
              nota='regolatori di temperatura: i Pres_* (simboli collegati) partono da FALSE'),
         dict(nome=['Inverter*'], ruolo='attuatore', segnaposto_valori={'LErrorCode': 'Err_Code', '*Error Code': 'Err_Code'},
              nota='inverter: il codice errore (elenco di testi) e\' un valore runtime, nel testo compare come Err_Code'),
@@ -214,7 +214,7 @@ def _scrivi_nuovo(path, dati, intestazione=INTESTAZIONE, versione=False):
                        default_flow_style=None, width=110)
 
 
-VERSIONE_PREDEFINITI = 9        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
+VERSIONE_PREDEFINITI = 10        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
 
 
 def _nomi(b):
