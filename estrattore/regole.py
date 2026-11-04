@@ -14,7 +14,7 @@ import yaml
 
 NOME_AZIENDALE = 'regole_aziendali.yaml'
 RUOLI = ('attuatore', 'gestione', 'generico')
-CAMPI_BLOCCO = {'nome', 'ruolo', 'dati_config_escludono', 'richiede_uno_di', 'statiche_iniziali_false', 'statiche_false_nomi', 'allarmi_da_uscite',
+CAMPI_BLOCCO = {'nome', 'ruolo', 'dati_config_escludono', 'richiede_uno_di', 'statiche_iniziali_false', 'statiche_false_nomi', 'allarmi',
                 'default_ingressi', 'nota', 'chi', 'data', 'origine'}
 GENERALI = {
     'false_su_segnale': ('promemoria', 'ignora'),
@@ -39,8 +39,12 @@ INTESTAZIONE = """\
 #                        anche quando la prima lettura precede la scrittura nel blocco (RotK)
 #   statiche_false_nomi: elenco di nomi (con *) delle sole statiche Bool che partono da FALSE
 #                        (RegTemperatura: Simboli.Pres_*, MSG.AL_K*, MSG.AL_V*, MSG.AL_ErroreSondaAux, TON_RitCtrl*)
-#   allarmi_da_uscite: {parte finale del nome allarme: uscita} -> l'allarme esiste solo se l'uscita del
-#                        blocco e' collegata (LivelliRabbocco: W_RabbBloc -> QRabbocco)
+#   allarmi: tabella per allarme, chiave = parte finale del nome dell'allarme (es. AL_KRiscald):
+#                        richiede: [pin] -> l'allarme esiste solo se TUTTI i pin sono collegati
+#                        uno_di:   [pin] -> esiste solo se ALMENO UNO e' collegato
+#                        varianti: {n: {valore: [pin]}} -> il valore di SD_n (discriminante del
+#                                  testo) resta solo se almeno uno dei pin e' collegato
+#                        (senza voce l'allarme e' deciso dal motore leggendo il codice del blocco)
 #   default_ingressi: {Pin: true} -> valore degli ingressi non collegati, se diverso da FALSE (valore
 #                        iniziale dell'interfaccia del blocco)
 #   nota, chi, data: liberi, servono a ricordare perche' esiste la regola
@@ -61,9 +65,25 @@ PREDEFINITE = dict(
              nota='senza V ne K collegati e\' un segnaposto: nessun allarme'),
         dict(nome=['AccMot*', 'AccInverter*', 'EVM*', 'MC_*'], ruolo='attuatore'),
         dict(nome=['LivelliRabbocco*', 'LivelliRabbAna*'], ruolo='attuatore',
-             allarmi_da_uscite={'W_RabbBloc': 'QRabbocco', 'W_SvuotBloc': 'QSvuotamento'},
+             allarmi={'W_RabbBloc': dict(richiede=['QRabbocco']), 'W_SvuotBloc': dict(richiede=['QSvuotamento'])},
              nota="tempo massimo di rabbocco/svuotamento solo se l'uscita corrispondente e' collegata"),
-        dict(nome=['RegTemp*'], ruolo='attuatore', statiche_false_nomi=['Simboli.Pres_*', 'MSG.AL_K*', 'MSG.AL_V*', 'MSG.AL_ErroreSondaAux', 'TON_RitCtrl*'],
+        dict(nome=['Pompa', 'Pompa_*'], ruolo='attuatore',
+             allarmi={'AL_K': dict(uno_di=['V', 'K'], varianti={4: {0: ['V'], 1: ['K'], 2: ['K']}}),
+                      'AL_KVent': dict(uno_di=['V_Vent', 'K_Vent'], varianti={4: {0: ['V_Vent'], 1: ['K_Vent'], 2: ['K_Vent']}}),
+                      'PO_AL_Flux': dict(richiede=['FlussostatoOK']),
+                      'AG_Emerg': dict(richiede=['EmergenzaOK'])},
+             nota='pompe: salvamotore (V), feedback (K), ventilazione, flussostato ed emergenza solo se collegati'),
+        dict(nome=['RegTemp*'], ruolo='attuatore',
+             allarmi={'AL_ErroreSonda': dict(richiede=['SondaTemp']),
+                      'AL_ErroreSondaAux': dict(richiede=['SondaTempAux']),
+                      'AL_LimDiffSonde': dict(richiede=['SondaTemp', 'SondaTempAux']),
+                      'W_CtrlDiffSonde': dict(richiede=['SondaTemp', 'SondaTempAux']),
+                      'AL_KRiscald': dict(uno_di=['V_Riscaldamento', 'K_Riscaldamento']),
+                      'AL_KRiscaldAux': dict(uno_di=['V_RiscaldamentoAux', 'K_RiscaldamentoAux']),
+                      'AL_KRaffred': dict(uno_di=['V_Raffreddamento', 'K_Raffreddamento']),
+                      'AL_KVent1': dict(uno_di=['V_Ventilazione1', 'K_Ventilazione1']),
+                      'AL_KVent2': dict(uno_di=['V_Ventilazione2', 'K_Ventilazione2'])},
+             statiche_false_nomi=['Simboli.Pres_*', 'MSG.AL_K*', 'MSG.AL_V*', 'MSG.AL_ErroreSondaAux', 'TON_RitCtrl*'],
              nota='regolatori di temperatura: i Pres_* (simboli collegati) partono da FALSE'),
         dict(nome=['Raddr*', 'Dosatric*', 'Coperchi*', 'Moviment*', 'MovT_*', 'GalvMov*', 'Ultrasuon*',
                    'Livell*', 'Pomp*', 'Carro*', 'Trasf*', 'ModuloTrasf*', 'Rotobar*', 'Scrubber*', 'Chiller*',
