@@ -1513,6 +1513,16 @@ def _vasche_livello(cur, instance):
 
 def _net_number(owner, pos):
     ps = sorted(NETWORKS.get(owner) or ())
+    try:
+        # piu' copie dello stesso blocco (una per CPU): le reti si contano nella copia di pos
+        E_ = DB_CTX.get('E')
+        cp = block_cont(E_, pos) if E_ is not None and pos in ps else None
+        if cp is not None:
+            same = [q for q in ps if block_cont(E_, q) == cp]
+            if pos in same:
+                ps = same
+    except Exception:
+        pass
     return (ps.index(pos) + 1) if pos in ps else None, len(ps)
 
 
@@ -1664,6 +1674,14 @@ def extract(path):
 
     for c_ in calls:
         c_['cont'] = block_cont(E, c_['pos']) if c_.get('pos') is not None and c_.get('owner') else None
+    # reti del blocco con intestazione non leggibile: se il blocco (per nome) esiste in un solo software, e' quello
+    conts_by_owner = {}
+    for c_ in calls:
+        if c_.get('cont') is not None:
+            conts_by_owner.setdefault(c_['owner'], set()).add(c_['cont'])
+    for c_ in calls:
+        if c_.get('cont') is None and len(conts_by_owner.get(c_.get('owner'), ())) == 1:
+            c_['cont'] = next(iter(conts_by_owner[c_['owner']]))
     OWNER_CONTS.clear()
     for c_ in multi_all:
         if c_.get('cont') is not None:

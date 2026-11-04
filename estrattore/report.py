@@ -54,6 +54,8 @@ def dove(a):
             out.append('%s%s' % (b, r))
         else:
             out.append('%s%s: %s' % (b, r, el.get('istanza') or ''))
+    if a.get('cpu') and out:
+        out.insert(0, '[%s]' % a['cpu'])
     return '  \u203a  '.join(out)
 
 
