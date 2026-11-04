@@ -83,6 +83,9 @@ PREDEFINITE = dict(
         dict(nome=['LivelliRabbocco*', 'LivelliRabbAna*'], ruolo='attuatore',
              allarmi={'W_RabbBloc': dict(richiede=['QRabbocco']), 'W_SvuotBloc': dict(richiede=['QSvuotamento'])},
              nota="tempo massimo di rabbocco/svuotamento solo se l'uscita corrispondente e' collegata"),
+        dict(nome=['Dosatrice*'], ruolo='attuatore',
+             allarmi={'AL_K': dict(uno_di=['V', 'K'], varianti={4: {0: ['V'], 1: ['K'], 2: ['K']}})},
+             nota='dosatrici: salvamotore (V) e feedback (K) solo se collegati; serbatoio vuoto sempre attivo (dipende anche dal livello nei dati macchina)'),
         dict(nome=['Pompa', 'Pompa_*'], ruolo='attuatore',
              allarmi={'AL_K': dict(uno_di=['V', 'K'], varianti={4: {0: ['V'], 1: ['K'], 2: ['K']}}),
                       'AL_KVent': dict(uno_di=['V_Vent', 'K_Vent'], varianti={4: {0: ['V_Vent'], 1: ['K_Vent'], 2: ['K_Vent']}}),
@@ -197,7 +200,7 @@ def _scrivi_nuovo(path, dati, intestazione=INTESTAZIONE, versione=False):
                        default_flow_style=None, width=110)
 
 
-VERSIONE_PREDEFINITI = 4        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
+VERSIONE_PREDEFINITI = 5        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
 
 
 def _nomi(b):
