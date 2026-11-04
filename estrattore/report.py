@@ -21,6 +21,7 @@ CATEGORIES = [
     ('testo_assente', 'Richiamo a un testo assente nell\'elenco', 1, None),
     ('testo_dismesso', 'Testo segnato con # (non più usato) ma l\'allarme può scattare', 1, None),
     ('ingresso_senza_rif', 'Ingresso senza riferimento allo schema nel nome del simbolo', 1, None),
+    ('livello_pompa', 'Pompa associata a una vasca senza nessuna fonte di livello', 2, None),
     ('rif_incrociato', 'Stesso riferimento su posizioni diverse dello stesso blocco', 1, None),
     ('ingresso_non_sorvegliato', 'Sensore collegato ma nessun allarme generato lo sorveglia', 1, None),
     ('testo_duplicato', 'Stesso testo in allarmi di blocchi diversi', 2, None),
@@ -175,6 +176,10 @@ def all_texts(a):
     return [v['text'] for v in vs] if vs else [a.get('text') or '']
 
 
+def ik_p(a):
+    return (a.get('cpu'), istanza_blocco(a))
+
+
 def conta(allarmi):
     """(ID distinti, allarmi reali): da un ID possono nascere piu' allarmi (varianti ON/OFF, posizioni...)"""
     ids, n = set(), 0
@@ -274,6 +279,22 @@ class Risultato(object):
                     visti.add((ik, x['ingresso'], x['simbolo']))
                     res.setdefault(id(a), []).append(('ingresso_senza_rif', 1, 'Ingresso %s = "%s": manca il riferimento '
                                                       'allo schema tra parentesi alla fine del nome' % (x['ingresso'], x['simbolo'])))
+        # pompe associate a una vasca che non ha nessuna fonte di livello: ne' ingressi livello esterni collegati
+        # ne' un controllo livelli (LivelliRabbocco/LivelliRabbAna richiamato) sulla vasca
+        coperte = {(a.get('cpu'), v) for a in self.alarms if a.get('called') for v in (a.get('vasche_livello') or [])}
+        visti_p = set()
+        for a in doc:
+            if a.get('fb_alarm') != 'Pompa' or not (a.get('instance') or '').endswith('Pompa_PA_W_NoLiv'):
+                continue
+            m = re.match(r'NrVasca = (\d+)', (a.get('values') or {}).get('2') or '')
+            if not m or int(m.group(1)) < 1 or ik_p(a) in visti_p:
+                continue
+            visti_p.add(ik_p(a))
+            if {'LivExtStart', 'LivExtStop'} & set(a.get('collegati') or []) or (a.get('cpu'), int(m.group(1))) in coperte:
+                continue
+            res.setdefault(id(a), []).append(('livello_pompa', 2, 'Pompa associata alla vasca %s: nessun ingresso livello '
+                                              'esterno collegato e nessun controllo livelli (LivelliRabbocco/LivelliRabbAna) '
+                                              'richiamato per questa vasca' % m.group(1)))
         # sensori collegati che nessun allarme generato sorveglia: il riferimento compare solo in allarmi o varianti
         # esclusi (es. sensore cablato ma bit di presenza a 0 nella configurazione del PosEV). Un ingresso il cui
         # riferimento non compare in nessun testo (es. K del CtrlK, testi senza riferimento) non si giudica.
