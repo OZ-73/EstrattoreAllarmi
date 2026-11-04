@@ -629,6 +629,8 @@ TYPE_FMT = {'UInt': '<H', 'Int': '<h', 'USInt': '<B', 'SInt': '<b', 'Byte': '<B'
 def db_value(path):
     """Valore iniziale di 'DB.membro[i].membro...' (indici numerici). None se non determinabile."""
     toks = re.findall(r'([A-Za-z_][A-Za-z0-9_]*)(?:\[(\d+)\])?', path)
+    if len(toks) > 2 and (toks[0][0],) not in DB_LAYOUT and (toks[0][0] + '.' + toks[1][0],) in DB_LAYOUT:
+        toks = [(toks[0][0] + '.' + toks[1][0], toks[1][1])] + toks[2:]     # nome del DB con il punto (Carro01.DBM_Carro)
     if len(toks) < 2:
         return None
     db = toks[0][0]
@@ -4750,6 +4752,8 @@ class Frame(object):
                 if any(not isinstance(x, Rt) for _, x in v):
                     return v
         root = text.split('.')[0]
+        if root not in DB_DBNAMES and text.count('.') >= 2 and '.'.join(text.split('.')[:2]) in DB_DBNAMES:
+            root = '.'.join(text.split('.')[:2])        # nome del DB con il punto (Carro01.DBM_Carro)
         if root in DB_DBNAMES and not is_runtime_db(root):
             v = db_value(text)
             if v is not None:
