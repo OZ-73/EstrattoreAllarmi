@@ -22,7 +22,7 @@ CATEGORIES = [
     ('testo_dismesso', 'Testo segnato con # (non più usato) ma l\'allarme può scattare', 1, None),
     ('ingresso_senza_rif', 'Ingresso senza riferimento allo schema nel nome del simbolo', 1, None),
     ('livello_pompa', 'Pompa associata a una vasca senza nessuna fonte di livello', 2, None),
-    ('feedback_uscite', 'Uscita e ingressi di feedback (salvamotore, teleruttore) non coerenti', 2, None),
+    ('feedback_uscite', 'Ingressi di feedback collegati su un\'uscita non collegata', 2, None),
     ('rif_incrociato', 'Stesso riferimento su posizioni diverse dello stesso blocco', 1, None),
     ('ingresso_non_sorvegliato', 'Sensore collegato ma nessun allarme generato lo sorveglia', 1, None),
     ('testo_duplicato', 'Stesso testo in allarmi di blocchi diversi', 2, None),
@@ -307,7 +307,7 @@ class Risultato(object):
             res.setdefault(id(a), []).append(('livello_pompa', 2, 'Pompa associata alla vasca %s: nessun ingresso livello '
                                               'esterno collegato e nessun controllo livelli (LivelliRabbocco/LivelliRabbAna) '
                                               'richiamato per questa vasca' % m.group(1)))
-        # uscite collegate senza feedback, oppure feedback collegati su uscite non collegate (dimenticanze)
+        # feedback collegati su uscite non collegate (dimenticanza). Un'uscita senza feedback e' normale: puo' essere una EV
         visti_u = set()
         for a in doc:
             tab = next((v for k, v in USCITE_FEEDBACK.items() if (a.get('fb_alarm') or '').startswith(k)), None)
@@ -317,10 +317,7 @@ class Risultato(object):
             col = set(a.get('collegati') or [])
             for q, fbk in tab:
                 fc = [x for x in fbk if x in col]
-                if q in col and not fc:
-                    res.setdefault(id(a), []).append(('feedback_uscite', 2, 'Uscita %s collegata ma nessun ingresso di '
-                                                      'feedback collegato (%s)' % (q, ', '.join(fbk))))
-                elif q not in col and fc:
+                if q not in col and fc:
                     res.setdefault(id(a), []).append(('feedback_uscite', 2, 'Ingresso/i di feedback %s collegato/i ma '
                                                       'l\'uscita %s non e\' collegata' % (', '.join(fc), q)))
         # sensori collegati che nessun allarme generato sorveglia: il riferimento compare solo in allarmi o varianti

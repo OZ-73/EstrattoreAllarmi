@@ -55,7 +55,7 @@ INTESTAZIONE = """\
 PREDEFINITE = dict(
     generali=dict(false_su_segnale='promemoria', false_su_EN='blocco_bypassato', blocchi_sconosciuti='chiedi'),
     blocchi=[
-        dict(nome=['PosEV*'], ruolo='attuatore', dati_config_escludono=True,
+        dict(nome=['PosEV*'], ruolo='attuatore',
              nota='Config = presenza dei sensori di posizione; Pos2 = riposo'),
         dict(nome=['CtrlK*'], ruolo='attuatore', richiede_uno_di=['V', 'K'],
              nota='senza V ne K collegati e\' un segnaposto: nessun allarme'),
@@ -69,7 +69,7 @@ PREDEFINITE = dict(
                    'Livell*', 'Pomp*', 'Carro*', 'Trasf*', 'ModuloTrasf*', 'Rotobar*', 'Scrubber*', 'Chiller*',
                    'Analog*', 'Strument*', 'Inverter*', 'Pesatura*'], ruolo='attuatore',
              nota='blocchi campo della galvanica, carri e trasferitori'),
-        dict(nome=['RotK*'], ruolo='attuatore', dati_config_escludono=True, statiche_iniziali_false=True,
+        dict(nome=['RotK*'], ruolo='attuatore', statiche_iniziali_false=True,
              default_ingressi=dict(ManStop=True, V=True, ConInd=True, AbiAll=True),
              nota='nastri: Config = presenza di EDM, sensore di arresto, controllo V (non conta il collegamento)'),
         dict(nome=['CicloJB*', 'Servizi*', 'GestioneCiclo*'], ruolo='gestione', nota='blocchi di gestione'),
