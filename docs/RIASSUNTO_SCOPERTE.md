@@ -58,6 +58,9 @@ Chiave = fine del nome istanza dell'allarme; `richiede` (tutti gli ingressi coll
 - Campo stringa non collegato nel richiamo del Program_Alarm: testo vuoto (non più `<non collegato>`) + avviso "stringa_vuota" (da verificare).
 - Nuovi controlli: `lista_incoerente` (es. `LTipoCoperchio` mostrato con l'elenco `Galv_Tipi_Pompa` nel testo dell'allarme K del Coperchio di Alm2200: errore del progetto, gli allarmi mostrano "Spruzzi/Rabbocco"), `testo_vuoto` (allarme richiamato senza testo).
 
+- **Copie del blocco per CPU/software unit** (05/11): lo stesso blocco puo' avere versioni diverse; il controllo `versioni_blocco` lo segnala negli allarmi interessati (confronto dei Program_Alarm per copia). Le istruzioni di un blocco sono pero' ancora unite per nome del blocco, non separate per copia.
+- **Nome istanza ambiguo nelle reti Program_Alarm**: una rete puo' combaciare con piu' tabelle di identificatori (copie con nomi diversi: `AccInvTel1_PA_*`, `Inverter_PA_*`...). Si tiene la lettura scelta e si registrano le alternative, usate solo per nomi che nessuna rete letta normalmente possiede. Risolve gli inverter di Alm2200 (Rulliera 1-3, Scrubber 1-2). Aperto: InvSTZ[4]/[5] hanno `LNrIstanza` assegnata in piu' punti (NrIstanza, PRI.NrIstanza): serve la regola di priorita'.
+
 ## 7. Risultati di riferimento
 Ga1900 ~1620 allarmi richiamati; SLB2500 247; Comipont 52; OMB2600 111 (tutti risolti, 0 fuori elenco). Il 04/11 il confronto prima/dopo di Dove+Coperchi non ha cambiato altri campi su nessun progetto.
 
