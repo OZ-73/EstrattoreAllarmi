@@ -22,6 +22,7 @@ CATEGORIES = [
     ('testo_dismesso', 'Testo segnato con # (non più usato) ma l\'allarme può scattare', 1, None),
     ('ingresso_senza_rif', 'Ingresso senza riferimento allo schema nel nome del simbolo', 1, None),
     ('livello_pompa', 'Pompa associata a una vasca senza nessuna fonte di livello', 2, None),
+    ('feedback_uscite', 'Uscita e ingressi di feedback (salvamotore, teleruttore) non coerenti', 2, None),
     ('rif_incrociato', 'Stesso riferimento su posizioni diverse dello stesso blocco', 1, None),
     ('ingresso_non_sorvegliato', 'Sensore collegato ma nessun allarme generato lo sorveglia', 1, None),
     ('testo_duplicato', 'Stesso testo in allarmi di blocchi diversi', 2, None),
@@ -176,6 +177,17 @@ def all_texts(a):
     return [v['text'] for v in vs] if vs else [a.get('text') or '']
 
 
+# uscite del blocco e relativi ingressi di feedback (salvamotore V, teleruttore K): blocco -> [(uscita, [feedback])]
+USCITE_FEEDBACK = {
+    'RegTemp': [('QRiscaldamento', ['V_Riscaldamento', 'K_Riscaldamento']),
+                ('QRiscaldamentoAux', ['V_RiscaldamentoAux', 'K_RiscaldamentoAux']),
+                ('QRaffreddamento', ['V_Raffreddamento', 'K_Raffreddamento']),
+                ('QVentilazione1', ['V_Ventilazione1', 'K_Ventilazione1']),
+                ('QVentilazione2', ['V_Ventilazione2', 'K_Ventilazione2'])],
+    'Pompa': [('Q', ['V', 'K']), ('Q_Vent', ['V_Vent', 'K_Vent'])],
+}
+
+
 def ik_p(a):
     return (a.get('cpu'), istanza_blocco(a))
 
@@ -295,6 +307,22 @@ class Risultato(object):
             res.setdefault(id(a), []).append(('livello_pompa', 2, 'Pompa associata alla vasca %s: nessun ingresso livello '
                                               'esterno collegato e nessun controllo livelli (LivelliRabbocco/LivelliRabbAna) '
                                               'richiamato per questa vasca' % m.group(1)))
+        # uscite collegate senza feedback, oppure feedback collegati su uscite non collegate (dimenticanze)
+        visti_u = set()
+        for a in doc:
+            tab = next((v for k, v in USCITE_FEEDBACK.items() if (a.get('fb_alarm') or '').startswith(k)), None)
+            if not tab or ik_p(a) in visti_u or a.get('collegati') is None:
+                continue
+            visti_u.add(ik_p(a))
+            col = set(a.get('collegati') or [])
+            for q, fbk in tab:
+                fc = [x for x in fbk if x in col]
+                if q in col and not fc:
+                    res.setdefault(id(a), []).append(('feedback_uscite', 2, 'Uscita %s collegata ma nessun ingresso di '
+                                                      'feedback collegato (%s)' % (q, ', '.join(fbk))))
+                elif q not in col and fc:
+                    res.setdefault(id(a), []).append(('feedback_uscite', 2, 'Ingresso/i di feedback %s collegato/i ma '
+                                                      'l\'uscita %s non e\' collegata' % (', '.join(fc), q)))
         # sensori collegati che nessun allarme generato sorveglia: il riferimento compare solo in allarmi o varianti
         # esclusi (es. sensore cablato ma bit di presenza a 0 nella configurazione del PosEV). Un ingresso il cui
         # riferimento non compare in nessun testo (es. K del CtrlK, testi senza riferimento) non si giudica.
