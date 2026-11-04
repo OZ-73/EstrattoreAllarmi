@@ -1068,7 +1068,9 @@ def DBVAL_VARIABLE(root, v):
 DEFAULT_RULES = dict(
     blocchi=[
         dict(nome=['PosEV*'], ruolo='attuatore',
-             nota='Config = presenza dei sensori di posizione'),
+             allarmi={'AL_Contemp': dict(richiede=['XPos1', 'XPos2']),
+                      'AL_CtrlMov': dict(uno_di=['XPos1', 'XPos2'])},
+             nota='sensori di posizione: contano i pin XPos1/XPos2 collegati (non i bit di Config)'),
         dict(nome=['CtrlK*'], ruolo='attuatore', richiede_uno_di=['V', 'K']),
         dict(nome=['AccMot*', 'AccInverter*', 'EVM*', 'MC_*'], ruolo='attuatore'),
         dict(nome=['LivelliRabbocco*', 'LivelliRabbAna*'], ruolo='attuatore',
@@ -1211,7 +1213,7 @@ def _filtra_varianti_tabella(chain, fb, nome, sds, warn):
     """varianti per valore del discriminante (SD_n): tenute solo se i pin indicati sono collegati"""
     spec = _spec_allarme(fb, nome)
     pins = chain[-1][1] if chain and len(chain[-1]) > 1 and isinstance(chain[-1][1], dict) else None
-    if not spec or pins is None or not spec.get('varianti'):
+    if not spec or not pins or not spec.get("varianti"):
         return
     for sd_n, mappa in spec['varianti'].items():
         op = sds.get(int(sd_n))
@@ -1235,20 +1237,17 @@ def _filtra_varianti_tabella(chain, fb, nome, sds, warn):
 
 
 def _drop_absent_positions(chain, site, sds, warn):
+    """PosEV: una posizione senza sensore collegato (pin XPos<k> non collegato) non ha il relativo allarme.
+    (Regola di Oscar: contano i collegamenti, non i bit di configurazione dei dati)"""
+    if not chain or not str(chain[-1][0] or '').split('.')[-1].lower().startswith('posev'):
+        return
     fr = frames_for_chain(chain)
     if fr is None:
         return
-    ids = BLOCK_IDENT.get(fr.fb, {})
-    bits = {}
-    for nm in ids:
-        m = re.fullmatch(r'Conf\.oXPos(\d)Pr', nm)
-        if m:
-            try:
-                v = fr.read(nm, site['key'])
-            except Exception:
-                return
-            if len(v) == 1 and isinstance(v[0][1], bool):
-                bits[m.group(1)] = v[0][1]
+    pins = chain[-1][1] if chain and len(chain[-1]) > 1 and isinstance(chain[-1][1], dict) else {}
+    bits = {k: _pin_collegato(pins, 'XPos%s' % k) for k in '12' if 'XPos%s' % k in pins}
+    if not bits:
+        return
     absent = [k for k, b in bits.items() if b is False]
     if not absent:
         return
@@ -1266,13 +1265,13 @@ def _drop_absent_positions(chain, site, sds, warn):
             if len(keep) < len(op['alts']):
                 if keep:
                     op['alts'] = keep
-                    warn.append('posizione %s senza sensore (configurazione): relativo allarme escluso'
+                    warn.append('posizione %s senza sensore collegato: relativo allarme escluso'
                                 % '/'.join(absent))
                 else:
-                    warn.append('nessun sensore di posizione da configurazione: allarme non attivabile')
+                    warn.append('nessun sensore di posizione collegato: allarme non attivabile')
                     CURRENT['not_activatable'] = True
         elif op.get('kind') == 'const' and op.get('interp') and op.get('value') in vals and len(absent) == len(bits):
-            warn.append('nessun sensore di posizione da configurazione: allarme non attivabile')
+            warn.append('nessun sensore di posizione collegato: allarme non attivabile')
             CURRENT['not_activatable'] = True
 
 
@@ -1910,7 +1909,7 @@ def extract(path):
         # tabella degli allarmi del blocco (regole): l'allarme esiste solo se i pin indicati sono collegati
         #   richiede = tutti i pin; uno_di = almeno uno. (varianti: vedi piu' sotto)
         pins_ = chain[-1][1] if chain and len(chain[-1]) > 1 and isinstance(chain[-1][1], dict) else None
-        spec_ = _spec_allarme(cur, parts[-1])
+        spec_ = _spec_allarme(cur, parts[-1]) if called and pins_ else None     # (istanze mai chiamate: nessun collegamento da leggere)
         if spec_ and pins_ is not None:
             ign_ = sorted({p_ for p_ in (spec_.get('richiede', []) + spec_.get('uno_di', [])
                                          + [x_ for m_ in (spec_.get('varianti') or {}).values() for q_ in m_.values() for x_ in q_])
