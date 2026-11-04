@@ -7,6 +7,7 @@ Legge direttamente System/PEData.plf dallo ZIP (nessun Openness).
 Perimetro: allarmi di programma; allarmi di sistema esclusi.
 """
 import argparse
+import fnmatch
 import traceback
 import json
 import bisect
@@ -1102,7 +1103,7 @@ DEFAULT_RULES = dict(
                       'AL_KVent2': dict(uno_di=['V_Ventilazione2', 'K_Ventilazione2'])},
              statiche_false_nomi=['Simboli.Pres_*', 'MSG.AL_K*', 'MSG.AL_V*', 'MSG.AL_ErroreSondaAux', 'TON_RitCtrl*'],
              nota='regolatori di temperatura: i Pres_* (simboli collegati) partono da FALSE'),
-        dict(nome=['Inverter*'], ruolo='attuatore', segnaposto_valori=dict(LErrorCode='Err_Code'),
+        dict(nome=['Inverter*'], ruolo='attuatore', segnaposto_valori={'LErrorCode': 'Err_Code', '*Error Code': 'Err_Code'},
              nota='inverter: il codice errore (elenco di testi) e\' un valore runtime, nel testo compare come Err_Code'),
         dict(nome=['Raddr*', 'Dosatric*', 'Coperchi*', 'Moviment*', 'MovT_*', 'GalvMov*', 'Ultrasuon*',
                    'Livell*', 'Pomp*', 'Carro*', 'Trasf*', 'ModuloTrasf*', 'Rotobar*', 'Scrubber*', 'Chiller*',
@@ -1374,6 +1375,9 @@ def render_field(info, op, tlists, tl_id, lang=None):
             return CURRENT.get('cpu') or '<nome CPU>'
         return '<%s>' % kw
     if dom == 'AlarmTextTextList':
+        for nm_, lab_ in (CURRENT.get('segnaposto_valori') or {}).items():
+            if k != 'const' and fnmatch.fnmatchcase(str(info.get('textlist') or ''), nm_):
+                return lab_         # valore scelto a runtime (es. codice errore dell'inverter): segnaposto della regola
         if k == 'const':
             try:
                 v = int(op['value']) if isinstance(op['value'], Unset) else int(str(op['value']).strip("'"))

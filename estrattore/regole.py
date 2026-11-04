@@ -47,8 +47,9 @@ INTESTAZIONE = """\
 #                        (senza voce l'allarme e' deciso dal motore leggendo il codice del blocco)
 #   default_ingressi: {Pin: true} -> valore degli ingressi non collegati, se diverso da FALSE (valore
 #                        iniziale dell'interfaccia del blocco)
-#   segnaposto_valori: {Variabile: Etichetta} -> un parametro del blocco non collegato (es. il codice errore
-#                        di un inverter, scelto a runtime) compare nel testo come <Etichetta>
+#   segnaposto_valori: {Nome: Etichetta} -> il nome e' di una variabile del blocco non collegata oppure di un
+#                        elenco di testi (con * come jolly): il valore scelto a runtime (es. codice errore
+#                        dell'inverter) compare nel testo come Etichetta
 #   nota, chi, data: liberi, servono a ricordare perche' esiste la regola
 #
 # Esempio (CtrlK): AL_V esiste solo se V e' collegato; AL_KOff solo se K e' collegato; ogni altro
@@ -109,7 +110,7 @@ PREDEFINITE = dict(
                       'AL_KVent2': dict(uno_di=['V_Ventilazione2', 'K_Ventilazione2'])},
              statiche_false_nomi=['Simboli.Pres_*', 'MSG.AL_K*', 'MSG.AL_V*', 'MSG.AL_ErroreSondaAux', 'TON_RitCtrl*'],
              nota='regolatori di temperatura: i Pres_* (simboli collegati) partono da FALSE'),
-        dict(nome=['Inverter*'], ruolo='attuatore', segnaposto_valori=dict(LErrorCode='Err_Code'),
+        dict(nome=['Inverter*'], ruolo='attuatore', segnaposto_valori={'LErrorCode': 'Err_Code', '*Error Code': 'Err_Code'},
              nota='inverter: il codice errore (elenco di testi) e\' un valore runtime, nel testo compare come Err_Code'),
         dict(nome=['Raddr*', 'Dosatric*', 'Coperchi*', 'Moviment*', 'MovT_*', 'GalvMov*', 'Ultrasuon*',
                    'Livell*', 'Pomp*', 'Carro*', 'Trasf*', 'ModuloTrasf*', 'Rotobar*', 'Scrubber*', 'Chiller*',
@@ -207,7 +208,7 @@ def _scrivi_nuovo(path, dati, intestazione=INTESTAZIONE, versione=False):
                        default_flow_style=None, width=110)
 
 
-VERSIONE_PREDEFINITI = 7        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
+VERSIONE_PREDEFINITI = 8        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
 
 
 def _nomi(b):
