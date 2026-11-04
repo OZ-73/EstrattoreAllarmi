@@ -1194,6 +1194,7 @@ def load_verified(path):
         VERIFIED.setdefault(k, {})[e.get('avviso')] = dict(nota=e.get('nota'), chi=e.get('chi'), data=e.get('data'))
 CALLS_ALL = []
 SRV_USED = {}
+DOVE_OWNER = {}      # id(argomenti della chiamata) -> blocco da mostrare nella colonna Dove (chiamata trovata come riserva)
 OWNER_MULTI = set()   # (blocco, 'Arr[n]') richiami di elementi di array di multi-istanze riconosciuti nelle reti
 COSTANTI = {}   # costanti utente incontrate nel codice (nome -> valore), es. NumVasche
 CURRENT = {}   # contesto dell'allarme in corso di composizione (es. nome CPU per $$CpuName$$)
@@ -1516,8 +1517,9 @@ def _location(chain, cur, an):
         for el in chain or []:
             if len(el) > 3 and el[2] and el[1]:
                 pos = CALL_NET.get(id(el[1]))
-                n, tot = _net_number(el[2], pos) if pos is not None else (None, 0)
-                out.append(dict(blocco=el[2], rete=n if tot > 1 else None, istanza=el[3] or el[0], tipo=el[0]))
+                ow_ = DOVE_OWNER.get(id(el[1]), el[2])
+                n, tot = _net_number(ow_, pos) if pos is not None else (None, 0)
+                out.append(dict(blocco=ow_, rete=n if tot > 1 else None, istanza=el[3] or el[0], tipo=el[0]))
         if an and an.get('pos') is not None and cur:
             n, tot = _net_number(an.get('owner') or cur, an['pos'])
             out.append(dict(blocco=an.get('owner') or cur, rete=n if tot > 1 else None,
@@ -1608,6 +1610,7 @@ def lang_name(lc):
 def extract(path):
     QUESTIONS.clear()
     COSTANTI.clear()
+    DOVE_OWNER.clear()
     NETWORKS.clear()
     CALL_NET.clear()
     d = load_plf(path)
@@ -1784,6 +1787,8 @@ def extract(path):
                     c = cands[0]
                     warn.append('chiamata %s attribuita a %s invece di %s (blocco della rete incerto)'
                                 % (p, c['owner'], cur))
+                    if k_p == 0:
+                        DOVE_OWNER[id(c['args'])] = cur
             elif not c:
                 # riserva: proprietario della rete non riconosciuto -> unica chiamata con questo nome di istanza
                 cands = [v for v in multi_all if v['inst'] == p]
@@ -1801,6 +1806,10 @@ def extract(path):
                     c = cands[0]
                     warn.append('chiamata %s attribuita a %s invece di %s (blocco della rete incerto)'
                                 % (p, c['owner'], cur))
+                    if cur and not str(cur).startswith('blocco#') and c['owner'] != cur and k_p == 0:
+                        # il blocco del DB e' noto: la rete e' sua (l'attribuzione del parser a un blocco vicino
+                        # e' sbagliata), la colonna Dove mostra il blocco vero
+                        DOVE_OWNER[id(c['args'])] = cur
             if not c and '[' in p:
                 # elemento di un array di multi-istanze: se nessuna rete lo richiama e' inutilizzato (riserva)
                 base = p.split('[')[0]
