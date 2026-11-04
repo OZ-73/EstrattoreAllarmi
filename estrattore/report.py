@@ -22,6 +22,7 @@ CATEGORIES = [
     ('testo_dismesso', 'Testo segnato con # (non più usato) ma l\'allarme può scattare', 1, None),
     ('ingresso_senza_rif', 'Ingresso senza riferimento allo schema nel nome del simbolo', 1, None),
     ('livello_pompa', 'Pompa associata a una vasca senza nessuna fonte di livello', 2, None),
+    ('config_posev', 'PosEV: sensori di posizione previsti dalla configurazione diversi dai collegamenti', 2, None),
     ('feedback_uscite', 'Ingressi di feedback collegati su un\'uscita non collegata', 2, None),
     ('rif_incrociato', 'Stesso riferimento su posizioni diverse dello stesso blocco', 1, None),
     ('ingresso_non_sorvegliato', 'Sensore collegato ma nessun allarme generato lo sorveglia', 1, None),
@@ -320,6 +321,21 @@ class Risultato(object):
                 if q not in col and fc:
                     res.setdefault(id(a), []).append(('feedback_uscite', 2, 'Ingresso/i di feedback %s collegato/i ma '
                                                       'l\'uscita %s non e\' collegata' % (', '.join(fc), q)))
+        # PosEV: la parola di configurazione prevede XPos1/XPos2 diversamente dai pin collegati
+        visti_c = set()
+        for a in self.alarms:
+            cfg = a.get('config_posizioni')
+            if not a.get('called') or not cfg or ik_p(a) in visti_c or a.get('collegati') is None:
+                continue
+            visti_c.add(ik_p(a))
+            col = set(a.get('collegati') or [])
+            for k in ('1', '2'):
+                if cfg.get(k) is True and 'XPos' + k not in col:
+                    res.setdefault(id(a), []).append(('config_posev', 2, 'Configurazione: sensore di posizione %s previsto '
+                                                      'ma l\'ingresso XPos%s non e\' collegato' % (k, k)))
+                elif cfg.get(k) is False and 'XPos' + k in col:
+                    res.setdefault(id(a), []).append(('config_posev', 2, 'Ingresso XPos%s collegato ma la configurazione '
+                                                      'non prevede il sensore di posizione %s' % (k, k)))
         # sensori collegati che nessun allarme generato sorveglia: il riferimento compare solo in allarmi o varianti
         # esclusi (es. sensore cablato ma bit di presenza a 0 nella configurazione del PosEV). Un ingresso il cui
         # riferimento non compare in nessun testo (es. K del CtrlK, testi senza riferimento) non si giudica.
