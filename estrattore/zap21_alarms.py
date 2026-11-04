@@ -1750,6 +1750,10 @@ def extract(path):
             c_['cont'] = min(pos_cont[c_['owner']], key=lambda t_: abs(t_[0] - c_['pos']))[1]
     # DB con lo stesso nome in piu' CPU (Allarmi_BOOL_DB): la chiamata del DB vale per la CPU in cui si trova
     by_db_cpu = {}
+    alarm_nets_cpu = {}                 # reti Program_Alarm per copia del blocco (CPU/software unit)
+    for c_ in calls:
+        if c_['callee'] == 'Program_Alarm' and c_.get('cont') is not None:
+            alarm_nets_cpu[(c_['owner'], c_['inst'], c_['cont'])] = c_
     for c_ in calls:
         if c_['inst_kind'] == 'AufDBBlock' and c_['inst'] and c_.get('cont') is not None:
             by_db_cpu[(c_['cont'], c_['inst'])] = c_
@@ -1758,6 +1762,18 @@ def extract(path):
         if c_.get('cont') is not None:
             OWNER_CONTS.setdefault(c_['owner'], set()).add(c_['cont'])
     multi_cpu = {(c_['owner'], c_['inst'], c_.get('cont')): c_ for c_ in multi_all}
+    for c_ in ALT_NETS:
+        c_['cont'] = block_cont(E, c_['pos']) if c_.get('pos') is not None and c_.get('owner') else None
+        if c_.get('cont') is None and c_.get('owner') in conts_by_owner and len(conts_by_owner[c_['owner']]) == 1:
+            c_['cont'] = next(iter(conts_by_owner[c_['owner']]))
+        if c_.get('cont') is None and c_.get('pos') is not None and pos_cont.get(c_.get('owner')):
+            c_['cont'] = min(pos_cont[c_['owner']], key=lambda t_: abs(t_[0] - c_['pos']))[1]
+    # nome dell'istanza ambiguo: la lettura alternativa vale solo se il nome cercato manca nelle reti lette per primo
+    alarm_nets_alt_cpu, alarm_nets_alt = {}, {}
+    LEAF_PRIMARI = {i_ for (o_, i_) in alarm_nets}
+    for c_ in ALT_NETS:
+        alarm_nets_alt_cpu.setdefault((c_['owner'], c_['inst'], c_.get('cont')), c_)
+        alarm_nets_alt.setdefault((c_['owner'], c_['inst']), c_)
     OWNER_MULTI_CPU.clear()
     OWNER_MULTI_CPU.update((c_['owner'], c_['inst'], c_.get('cont')) for c_ in multi_all if c_.get('inst') and '[' in str(c_['inst']))
     # copie dello stesso blocco in CPU / software unit diverse con contenuto diverso (reti, richiami di allarmi)
@@ -1772,11 +1788,18 @@ def extract(path):
                 d_['reti'].add(c_['pos'])
             if c_['callee'] == 'Program_Alarm' and c_.get('inst'):
                 d_['pa'].add(str(c_['inst']))
+                d_.setdefault('poss', {})[c_['pos']] = c_.get('poss') or frozenset([str(c_['inst'])])
         for ow_, cs_ in per_.items():
             if len(cs_) < 2 or str(ow_).startswith('blocco#'):
                 continue
-            sets_ = {frozenset(v_['pa']) for v_ in cs_.values()}
-            if len(sets_) > 1:
+            ks_ = list(cs_)
+            ref_ = [cs_[ks_[0]].get('poss', {})[p_] for p_ in sorted(cs_[ks_[0]].get('poss', {}))]
+            diverse_ = False
+            for k2_ in ks_[1:]:
+                oth_ = [cs_[k2_].get('poss', {})[p_] for p_ in sorted(cs_[k2_].get('poss', {}))]
+                if len(oth_) != len(ref_) or any(not (x_ & y_) for x_, y_ in zip(ref_, oth_)):
+                    diverse_ = True
+            if diverse_:
                 COPIE_DIVERSE[ow_] = {k_: sorted(v_['pa']) for k_, v_ in cs_.items()}
     except Exception:
         pass
@@ -2037,6 +2060,9 @@ def extract(path):
                             v_['owner'] = cur
                 FRAME_CACHE.clear()
         an = alarm_nets.get((cur, parts[-1]))
+        if an is None and cur and parts[-1] not in LEAF_PRIMARI:
+            # tabella di identificatori ambigua: il nome dell'allarme e' quello di una lettura alternativa della rete
+            an = alarm_nets_alt_cpu.get((cur, parts[-1], r.get('cpu_obj'))) or alarm_nets_alt.get((cur, parts[-1]))
         blocco_leggibile_ = (bool(cur) and not any(w_.startswith('chiamata') and 'non trovata in' in w_ for w_ in warn)
                              and (any(o_ == cur for (o_, i_) in alarm_nets)
                                   or any(v_['owner'] == cur for v_ in SCL_CALL_SITES.values())))
@@ -2922,17 +2948,7 @@ def parse_flgnets(E, groups, heads):
             nxt = next((x[1] for x in items[k_ + 1:] if x[2] == it[2] and x[1]), None)
             if prv and (nxt is None or nxt == prv):
                 items[k_] = (it[0], prv,) + it[2:]
-    for (pos, owner, gi_, parts, wires, byuid, g, nid) in items:
-        if owner:
-            NETWORKS.setdefault(owner, set()).add(pos)
-        try:
-            kop_compile(owner, pos, parts, wires, g)
-        except Exception as ex_:          # una rete non interpretabile non deve fermare l'estrazione
-            pass
-        try:
-            _rifsym_wiring(owner, parts, wires, g)
-        except Exception:
-            pass
+    def _build(pos, owner, parts, wires, byuid, g, nid, out):
         # pin -> operando
         con = {}
         logic_in = {}
@@ -2962,7 +2978,7 @@ def parse_flgnets(E, groups, heads):
                 src = args.get('in')
                 for pin, op in args.items():
                     if pin != 'in' and src is not None:
-                        calls.append(dict(owner=owner, lang='KOP', callee='MOVE', inst_kind=None, inst=None,
+                        out.append(dict(owner=owner, lang='KOP', callee='MOVE', inst_kind=None, inst=None,
                                           args={'in': src, 'out': op}, nid=nid, pos=pos))
                 continue
             if tag not in ('CRef', 'LRef', 'Call'):
@@ -2991,12 +3007,71 @@ def parse_flgnets(E, groups, heads):
                     args[pin_] = dict(kind='logic', text='(logica)')
             CALL_POS[id(args)] = (pos, 10 ** 6)     # posizione della chiamata (fine della rete)
             CALL_NET[id(args)] = pos
-            calls.append(dict(owner=owner, lang='KOP', callee=callee['name'] if callee else None,
+            out.append(dict(owner=owner, lang='KOP', callee=callee['name'] if callee else None,
                               inst_kind=instent['kind'] if instent else None,
                               inst=(instent['name'] if instent and instent['kind'] != 'MultInstAccess'
                                     else ((instent['name'] if '[' in (instent['name'] or '') else instent['path'][0]) if instent else None)),
                               args=args, pos=pos))
+
+    for (pos, owner, gi_, parts, wires, byuid, g, nid) in items:
+        if owner:
+            NETWORKS.setdefault(owner, set()).add(pos)
+        try:
+            kop_compile(owner, pos, parts, wires, g)
+        except Exception as ex_:          # una rete non interpretabile non deve fermare l'estrazione
+            pass
+        try:
+            _rifsym_wiring(owner, parts, wires, g)
+        except Exception:
+            pass
+        _build(pos, owner, parts, wires, byuid, g, nid, calls)
+    # reti Program_Alarm con piu' tabelle di identificatori compatibili: il nome dell'istanza dipende dalla tabella
+    # scelta (copie del blocco con allarmi diversi); si registrano anche le letture alternative
+    ALT_NETS.clear()
+    for k_, it in enumerate(items):
+        if len(alts_[k_]) < 2:
+            continue
+        (pos, owner, gi_, parts, wires, byuid, g, nid) = it
+        mine = [c for c in calls if c.get('pos') == pos and c['callee'] == 'Program_Alarm']
+        if not mine:
+            continue
+        poss = set()
+        alt_calls = []
+        for gi2, (g2, nid2) in alts_[k_]:
+            if gi2 == gi_:
+                continue
+            sv_stmts = len(BLOCK_STMTS.get(owner, []))
+            sv_ident = dict(BLOCK_IDENT.get(owner, {}))
+            sv_sites, sv_kcp = dict(ALARM_SITES), dict(KOP_CONST_PINS)
+            try:
+                kop_compile(owner, pos, parts, wires, g2)
+            except Exception:
+                pass
+            if owner in BLOCK_STMTS:
+                del BLOCK_STMTS[owner][sv_stmts:]
+            BLOCK_IDENT[owner] = sv_ident
+            for k2_ in list(ALARM_SITES):
+                if k2_ in sv_sites:
+                    ALARM_SITES[k2_] = sv_sites[k2_]        # il nome gia' letto non cambia
+            KOP_CONST_PINS.clear()
+            KOP_CONST_PINS.update(sv_kcp)
+            tmp = []
+            _build(pos, owner, parts, wires, byuid, g2, nid2, tmp)
+            for c in tmp:
+                if c['callee'] == 'Program_Alarm' and c['inst'] and c['inst'] not in {m_['inst'] for m_ in mine}:
+                    c['alt'] = True
+                    alt_calls.append(c)
+                    poss.add(c['inst'])
+        for c in mine:
+            poss.add(c['inst'])
+        fs = frozenset(poss)
+        for c in mine + alt_calls:
+            c['poss'] = fs
+        ALT_NETS.extend(alt_calls)
     return calls
+
+
+ALT_NETS = []     # letture alternative delle reti Program_Alarm (tabella di identificatori ambigua)
 
 
 LOGIC_PINS = []      # (blocco, istanza, tipo chiamato, ingresso, blocco simbolo o None): ingresso collegato a logica
