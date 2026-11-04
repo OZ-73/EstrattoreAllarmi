@@ -9,6 +9,7 @@ import threading
 import time
 import traceback
 import tkinter as tk
+import tkinter.font as tkfont
 from tkinter import filedialog, messagebox, ttk
 
 try:
@@ -71,6 +72,51 @@ class Tabella(ttk.Frame):
         self.ordini = ordini or {}
         self.righe, self.extra = [], []
         self.attivo = None          # (colonna, indice del modo)
+        self._tip, self._tip_key, self._tip_job = None, None, None
+        self.tv.bind('<Motion>', self._muovi, add='+')
+        self.tv.bind('<Leave>', lambda e: self._nascondi(), add='+')
+        self.tv.bind('<ButtonPress>', lambda e: self._nascondi(), add='+')
+        self.tv.bind('<MouseWheel>', lambda e: self._nascondi(), add='+')
+
+    # suggerimento con il testo completo della cella quando e' troncato (come in Esplora risorse)
+    def _nascondi(self):
+        if self._tip_job:
+            self.after_cancel(self._tip_job)
+            self._tip_job = None
+        if self._tip:
+            self._tip.destroy()
+            self._tip = None
+        self._tip_key = None
+
+    def _muovi(self, ev):
+        riga = self.tv.identify_row(ev.y)
+        col = self.tv.identify_column(ev.x)
+        if self.tv.identify_region(ev.x, ev.y) != 'cell' or not riga:
+            self._nascondi()
+            return
+        key = (riga, col)
+        if key == self._tip_key:
+            return
+        self._nascondi()
+        self._tip_key = key
+        self._tip_job = self.after(500, lambda: self._mostra(riga, col, ev.x_root, ev.y_root))
+
+    def _mostra(self, riga, col, x, y):
+        self._tip_job = None
+        try:
+            i = int(col.lstrip('#')) - 1
+            testo = str(self.tv.item(riga, 'values')[i])
+            larg = self.tv.column(self.colonne[i], 'width')
+            if not testo or tkfont.nametofont('TkDefaultFont').measure(testo) + 12 <= larg:
+                return
+        except (ValueError, IndexError, tk.TclError):
+            return
+        t = tk.Toplevel(self)
+        t.wm_overrideredirect(True)
+        t.wm_geometry('+%d+%d' % (x + 14, y + 18))
+        tk.Label(t, text=testo, justify='left', background='#FFFFE1', relief='solid', borderwidth=1,
+                 wraplength=700, padx=4, pady=2).pack()
+        self._tip = t
 
     def modi(self, col):
         if col in self.ordini:
