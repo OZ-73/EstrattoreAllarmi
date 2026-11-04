@@ -1389,6 +1389,33 @@ def _inputs(chain):
     return out
 
 
+def _collegati(chain):
+    """pin della chiamata collegati a qualcosa (ingresso, uscita, costante): serve ai controlli di coerenza"""
+    try:
+        a_ = chain[-1][1] if chain and len(chain[-1]) > 1 else None
+        return sorted(k for k, v in (a_ or {}).items() if isinstance(v, dict) and v.get('kind') not in (None, 'none'))
+    except Exception:
+        return []
+
+
+def _vasche_livello(cur, instance):
+    """vasche coperte da un controllo livelli (LivelliRabbocco/LivelliRabbAna): da NrVasca e NumVascheSucc dei dati"""
+    try:
+        if not str(cur).startswith(('LivelliRabbocco', 'LivelliRabbAna')):
+            return None
+        m_ = re.search(r'\[(\d+)\]', instance.split('\\')[-2] if '\\' in instance else instance)
+        if not m_:
+            return None
+        arr = 'LivelliRabbAna' if str(cur).startswith('LivelliRabbAna') else 'LivelliRabbocco'
+        base = 'DBM_Campo.%s[%s].' % (arr, m_.group(1))
+        ini, succ = db_value(base + 'NrVasca'), db_value(base + 'NumVascheSucc')
+        if not isinstance(ini, int) or ini < 1:
+            return None
+        return list(range(ini, ini + 1 + (succ if isinstance(succ, int) and succ > 0 else 0)))
+    except Exception:
+        return None
+
+
 def _net_number(owner, pos):
     ps = sorted(NETWORKS.get(owner) or ())
     return (ps.index(pos) + 1) if pos in ps else None, len(ps)
@@ -2121,7 +2148,7 @@ def extract(path):
             text_template=tpl, text=text, variants=variants, override=bool(over),
             values={str(k): v['text'] for k, v in sorted(sds.items())},
             texts_by_language=by_lang, warnings=warn, location=_location(chain, cur, an),
-            ingressi=_inputs(chain)))
+            ingressi=_inputs(chain), collegati=_collegati(chain), vasche_livello=_vasche_livello(cur, r['name'])))
     out.sort(key=lambda x: (x['cpu'] or '', x['number'] is None, x['number']))
     domande = sorted(QUESTIONS.values(), key=lambda q: q['blocco'].lower())
     return dict(domande=domande, perimetro='allarmi di programma; esclusi allarmi di sistema, degli oggetti tecnologici e automatici S7-GRAPH',
