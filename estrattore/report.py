@@ -45,10 +45,13 @@ GRAVITA = {1: 'Errore probabile', 2: 'Da verificare', 3: 'Informativo'}
 
 
 def dove(a):
-    """percorso per trovare l'istanza nel programma: CPU, blocco, istanza chiamata (dal livello piu' alto)"""
+    """percorso per trovare l'istanza nel programma: CPU, software unit/cartelle/blocco, istanza chiamata (dal livello piu' alto)"""
     out = []
     for el in a.get('location') or []:
         b = el.get('blocco') or ''
+        pth = [x for x in ([el.get('unita')] + list(el.get('cartelle') or [])) if x]
+        if pth:
+            b = '/'.join(pth + [b])
         if el.get('tipo') == 'Program_Alarm':
             out.append(b)
         else:
@@ -571,7 +574,7 @@ def esporta_excel(path, ris, lingue, verificati=None, confronto=None, progetto='
                         + [tl.get(l) if tl.get(l) is not None else ('' if l in tl else (v.get('text') if l == a.get('base_language') else ''))
                            for l in lingue] + [a.get('instance'), dove(a)])
     _sheet(wb, 'Allarmi', ['CPU', 'N°', 'Classe', 'Conferma'] + ['Testo %s' % l for l in lingue]
-           + ['Istanza (riferimento)', 'Dove (CPU, blocco, istanza)'],
+           + ['Istanza (riferimento)', 'Dove (CPU, unit/cartelle/blocco, istanza)'],
            [12, 7, 18, 9] + [70] * len(lingue) + [40, 70], rows,
            nota='Una riga per ogni messaggio (le varianti ON/OFF di uno stesso allarme hanno lo stesso numero).')
 
