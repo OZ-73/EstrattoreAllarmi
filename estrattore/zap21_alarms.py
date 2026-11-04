@@ -3042,6 +3042,7 @@ def parse_flgnets(E, groups, heads):
                 continue
             sv_stmts = len(BLOCK_STMTS.get(owner, []))
             sv_ident = dict(BLOCK_IDENT.get(owner, {}))
+            sv_sites, sv_kcp = dict(ALARM_SITES), dict(KOP_CONST_PINS)
             try:
                 kop_compile(owner, pos, parts, wires, g2)
             except Exception:
@@ -3049,10 +3050,15 @@ def parse_flgnets(E, groups, heads):
             if owner in BLOCK_STMTS:
                 del BLOCK_STMTS[owner][sv_stmts:]
             BLOCK_IDENT[owner] = sv_ident
+            for k2_ in list(ALARM_SITES):
+                if k2_ in sv_sites:
+                    ALARM_SITES[k2_] = sv_sites[k2_]        # il nome gia' letto non cambia
+            KOP_CONST_PINS.clear()
+            KOP_CONST_PINS.update(sv_kcp)
             tmp = []
             _build(pos, owner, parts, wires, byuid, g2, nid2, tmp)
             for c in tmp:
-                if c['callee'] == 'Program_Alarm' and c['inst']:
+                if c['callee'] == 'Program_Alarm' and c['inst'] and c['inst'] not in {m_['inst'] for m_ in mine}:
                     c['alt'] = True
                     alt_calls.append(c)
                     poss.add(c['inst'])
