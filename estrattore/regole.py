@@ -112,6 +112,12 @@ PREDEFINITE = dict(
              nota='regolatori di temperatura: i Pres_* (simboli collegati) partono da FALSE'),
         dict(nome=['Inverter*'], ruolo='attuatore', segnaposto_valori={'LErrorCode': 'Err_Code', '*Error Code': 'Err_Code'},
              nota='inverter: il codice errore (elenco di testi) e\' un valore runtime, nel testo compare come Err_Code'),
+        dict(nome=['Coperchi*'], ruolo='attuatore',
+             allarmi={'AL_Aperto': dict(uno_di=['XApertura', 'XAperturaB']),
+                      'AL_Chiuso': dict(richiede=['XChiusura']),
+                      'AL_DiscrAp': dict(richiede=['XApertura', 'XAperturaB']),
+                      'AL_K': dict(uno_di=['V', 'K'], varianti={5: {0: ['V'], 1: ['K'], 2: ['K']}})},
+             nota='coperchi vasca: due sensori di apertura (XApertura, XAperturaB, come PosEV); V/K come CtrlK (se nessuno dei due e\' collegato il coperchio e\' una elettrovalvola); W_CondAp/W_CondCh sempre attivi'),
         dict(nome=['Raddr*', 'Dosatric*', 'Coperchi*', 'Moviment*', 'MovT_*', 'GalvMov*', 'Ultrasuon*',
                    'Livell*', 'Pomp*', 'Carro*', 'Trasf*', 'ModuloTrasf*', 'Rotobar*', 'Scrubber*', 'Chiller*',
                    'Analog*', 'Strument*', 'Inverter*', 'Pesatura*'], ruolo='attuatore',
@@ -208,7 +214,7 @@ def _scrivi_nuovo(path, dati, intestazione=INTESTAZIONE, versione=False):
                        default_flow_style=None, width=110)
 
 
-VERSIONE_PREDEFINITI = 8        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
+VERSIONE_PREDEFINITI = 9        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
 
 
 def _nomi(b):

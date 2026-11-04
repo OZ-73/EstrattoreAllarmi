@@ -1105,6 +1105,12 @@ DEFAULT_RULES = dict(
              nota='regolatori di temperatura: i Pres_* (simboli collegati) partono da FALSE'),
         dict(nome=['Inverter*'], ruolo='attuatore', segnaposto_valori={'LErrorCode': 'Err_Code', '*Error Code': 'Err_Code'},
              nota='inverter: il codice errore (elenco di testi) e\' un valore runtime, nel testo compare come Err_Code'),
+        dict(nome=['Coperchi*'], ruolo='attuatore',
+             allarmi={'AL_Aperto': dict(uno_di=['XApertura', 'XAperturaB']),
+                      'AL_Chiuso': dict(richiede=['XChiusura']),
+                      'AL_DiscrAp': dict(richiede=['XApertura', 'XAperturaB']),
+                      'AL_K': dict(uno_di=['V', 'K'], varianti={5: {0: ['V'], 1: ['K'], 2: ['K']}})},
+             nota='coperchi vasca: due sensori di apertura (XApertura, XAperturaB, come PosEV); V/K come CtrlK (se nessuno dei due e\' collegato il coperchio e\' una elettrovalvola); W_CondAp/W_CondCh sempre attivi'),
         dict(nome=['Raddr*', 'Dosatric*', 'Coperchi*', 'Moviment*', 'MovT_*', 'GalvMov*', 'Ultrasuon*',
                    'Livell*', 'Pomp*', 'Carro*', 'Trasf*', 'ModuloTrasf*', 'Rotobar*', 'Scrubber*', 'Chiller*',
                    'Analog*', 'Strument*', 'Inverter*', 'Pesatura*'], ruolo='attuatore',
@@ -1530,7 +1536,7 @@ def _net_number(owner, pos):
     return (ps.index(pos) + 1) if pos in ps else None, len(ps)
 
 
-def _location(chain, cur, an):
+def _location(chain, cur, an, cpu_obj=None):
     """percorso nel programma per trovare l'istanza: [dict(blocco, rete, istanza)] dal livello piu' alto"""
     out = []
     try:
@@ -1539,11 +1545,22 @@ def _location(chain, cur, an):
                 pos = CALL_NET.get(id(el[1]))
                 ow_ = DOVE_OWNER.get(id(el[1]), el[2])
                 n, tot = _net_number(ow_, pos) if pos is not None else (None, 0)
-                out.append(dict(blocco=ow_, rete=n if tot > 1 else None, istanza=el[3] or el[0], tipo=el[0]))
+                u_, cart_ = (block_location_near(DB_CTX.get('E'), ow_, pos)
+                         if pos is not None and DB_CTX.get('E') is not None and ow_ == el[2] else (None, []))
+                out.append(dict(blocco=ow_, rete=n if tot > 1 else None, istanza=el[3] or el[0], tipo=el[0],
+                                unita=u_, cartelle=cart_))
         if an and an.get('pos') is not None and cur:
             n, tot = _net_number(an.get('owner') or cur, an['pos'])
+            pa_pos = an['pos']
+            if cpu_obj is not None:
+                # la stessa rete Program_Alarm esiste in ogni copia del blocco (una per CPU): si prende quella della CPU
+                pa_pos = next((c_['pos'] for c_ in CALLS_ALL if c_['callee'] == 'Program_Alarm' and c_.get('pos') is not None
+                               and c_['owner'] == an.get('owner') and c_['inst'] == an.get('inst')
+                               and c_.get('cont') == cpu_obj), pa_pos)
+            u_, cart_ = block_location(DB_CTX.get('E'), pa_pos) if DB_CTX.get('E') is not None else (None, [])
             out.append(dict(blocco=an.get('owner') or cur, rete=n if tot > 1 else None,
-                            istanza=an.get('inst') or 'Program_Alarm', tipo='Program_Alarm'))
+                            istanza=an.get('inst') or 'Program_Alarm', tipo='Program_Alarm',
+                            unita=u_, cartelle=cart_))
     except Exception:
         pass
     return out
@@ -1631,6 +1648,9 @@ def extract(path):
     QUESTIONS.clear()
     COSTANTI.clear()
     DOVE_OWNER.clear()
+    _TREE.clear()
+    _BLOCK_LOC_CACHE.clear()
+    POS_BLOCK_ID.clear()
     NETWORKS.clear()
     CALL_NET.clear()
     d = load_plf(path)
@@ -2324,7 +2344,7 @@ def extract(path):
             ack=ack, priority=prio, base_language=lang_name(base_lc) if base_lc else None,
             text_template=tpl, text=text, variants=variants, override=bool(over),
             values={str(k): v['text'] for k, v in sorted(sds.items())},
-            texts_by_language=by_lang, warnings=warn, location=_location(chain, cur, an),
+            texts_by_language=by_lang, warnings=warn, location=_location(chain, cur, an, r.get('cpu_obj')),
             ingressi=_inputs(chain), collegati=_collegati(chain), vasche_livello=_vasche_livello(cur, r['name']),
             config_posizioni=_config_posizioni(chain, site)))
     out.sort(key=lambda x: (x['cpu'] or '', x['number'] is None, x['number']))
@@ -2516,6 +2536,92 @@ def block_name_by_id(E, oid):
     return nm
 
 
+_TREE = {}
+POS_BLOCK_ID = {}     # posizione del documento -> ID del blocco proprietario (da doc_owner)
+
+
+def project_tree(E):
+    """Struttura dei blocchi: cartelle (ProgramBlocksFolder.Subfolder) con madre e figli, software unit (ProgramUnit)
+    con i blocchi che contengono. {'folders': {id: (nome, madre)}, 'block_folder': {id blocco: id cartella},
+    'unit_of': {id blocco: nome unita}}"""
+    if _TREE.get('E') is E:
+        return _TREE
+    hdr = re.compile(rb'\xff.{32}.{2,4}.\x10.\x00(....)\x00{4}', re.S)
+    folders, block_folder = {}, {}
+    try:
+        for m in re.finditer(rb'ProgramBlocksFolder\.Subfolder([\x02-\x40])', E):
+            ln = m.group(1)[0]
+            nm = E[m.end():m.end() + ln - 1]
+            if not re.fullmatch(rb'[ -~]{1,60}', nm):
+                continue
+            hs = list(hdr.finditer(E, max(0, m.start() - 400), m.start()))
+            if not hs:
+                continue
+            own = U32.unpack(hs[-1].group(1))[0]
+            a = m.end() + ln - 1
+            nx = hdr.search(E, a)
+            blk = E[a:min(nx.start() if nx else a + 4000, a + 6000)]
+            pm = re.search(rb'\x0e\x10\x02\x00(....)\x00{4}', blk[:260], re.S)
+            folders[own] = (nm.decode(), U32.unpack(pm.group(1))[0] if pm else None)
+            for x in re.findall(rb'\x13 \x02\x00.\x10[\"\x02]\x00(....)\x00{4}', blk, re.S):
+                block_folder[U32.unpack(x)[0]] = own
+        # software unit: ogni record 'ProgramUnit' elenca gli ID dei blocchi che contiene (versioni successive: unione)
+        unit_of = {}
+        ms = [(m.start(), E[m.end():m.end() + m.group(1)[0] - 1]) for m in re.finditer(rb'\x0cProgramUnit([\x02-\x30])', E)]
+        ms = [(o, n) for o, n in ms if re.fullmatch(rb'[ -~]+', n)]
+        for i, (o, n) in enumerate(ms):
+            end = min(ms[i + 1][0] if i + 1 < len(ms) else o + 8000, o + 8000)
+            for x in re.findall(rb'.\x10[\"\x02]\x00(....)\x00{4}', E[o:end], re.S):
+                unit_of.setdefault(U32.unpack(x)[0], n.decode())
+    except Exception:
+        pass
+    _TREE.clear()
+    _TREE.update(E=E, folders=folders, block_folder=block_folder, unit_of=unit_of)
+    return _TREE
+
+
+_BLOCK_LOC_CACHE = {}
+
+
+def block_location(E, pos):
+    """(software unit, [cartelle dalla radice]) del blocco a cui appartiene il documento in pos; (None, [])"""
+    try:
+        bid = POS_BLOCK_ID.get(pos)
+        if bid is None:
+            ids = [i for i in doc_parent_ids(E, pos) if block_name_by_id(E, i)]
+            if not ids:
+                return None, []
+            bid = ids[-1]
+        if bid in _BLOCK_LOC_CACHE:
+            return _BLOCK_LOC_CACHE[bid]
+        t = project_tree(E)
+        path, f, seen = [], t['block_folder'].get(bid), set()
+        while f in t['folders'] and f not in seen:
+            seen.add(f)
+            path.append(t['folders'][f][0])
+            f = t['folders'][f][1]
+        res = (t['unit_of'].get(bid), list(reversed(path)))
+        _BLOCK_LOC_CACHE[bid] = res
+        return res
+    except Exception:
+        return None, []
+
+
+def block_location_near(E, owner, pos):
+    """come block_location, ma se il documento non ha l'intestazione leggibile usa la rete piu' vicina dello stesso blocco"""
+    u, cart = block_location(E, pos)
+    if u or cart:
+        return u, cart
+    try:
+        best = min((c_['pos'] for c_ in CALLS_ALL if c_.get('owner') == owner and c_.get('pos') is not None
+                    and c_['pos'] in POS_BLOCK_ID), key=lambda q: abs(q - pos), default=None)
+        if best is not None:
+            return block_location(E, best)
+    except Exception:
+        pass
+    return None, []
+
+
 _BLOCK_CONT_CACHE = {}
 _OBJ_HDR_RE = re.compile(rb'\xff.{32}.{2,4}.\x10.\x00(....)\x00{4}', re.S)
 
@@ -2524,10 +2630,12 @@ def block_cont(E, pos):
     """software (CPU) che contiene il blocco a cui appartiene il documento in pos; None se non ricavabile.
     Lo stesso blocco (stesso nome) puo' esistere in piu' CPU con codice diverso (Allarmi_BOOL in Ga1900)."""
     try:
-        ids = [i for i in doc_parent_ids(E, pos) if block_name_by_id(E, i)]
-        if not ids:
-            return None
-        bid = ids[-1]
+        bid = POS_BLOCK_ID.get(pos)
+        if bid is None:
+            ids = [i for i in doc_parent_ids(E, pos) if block_name_by_id(E, i)]
+            if not ids:
+                return None
+            bid = ids[-1]
         if bid in _BLOCK_CONT_CACHE:
             return _BLOCK_CONT_CACHE[bid]
         res = None
@@ -2555,22 +2663,28 @@ def doc_owner(E, pos, heads):
             sid = U32.unpack(ms[-1].group(1))[0]
             for k in range(1, 9):
                 if sid - k in BLOCK_OWN:
+                    POS_BLOCK_ID[pos] = sid - k
                     return BLOCK_OWN[sid - k]
     ids = [U32.unpack(x)[0] for x in re.findall(rb'\x10\x22\x00(....)\x00{4}', hdr, re.S)]
     for i in reversed(ids):
         if i in BLOCK_OWN:
+            POS_BLOCK_ID[pos] = i
             return BLOCK_OWN[i]
     for i in reversed(ids):
         nm = block_name_by_id(E, i)
         if nm:
             BLOCK_OWN[i] = nm
+            POS_BLOCK_ID[pos] = i
             return nm
     # riferimento al blocco proprietario (4a 20 .. 01 10 22 00 <id>) senza nome leggibile: proprietario ignoto
     own = re.findall(rb'\x4a\x20..\x01\x10\x22\x00(....)\x00{4}', hdr, re.S)
     if own:
         return 'blocco#%x' % U32.unpack(own[-1])[0]
     pars = doc_parent_ids(E, pos)
-    return next((heads[p] for p in reversed(pars) if p in heads), None)
+    pk = next((p for p in reversed(pars) if p in heads), None)
+    if pk is not None:
+        POS_BLOCK_ID[pos] = pk
+    return heads[pk] if pk is not None else None
 
 
 def doc_parent_ids(E, pos):
