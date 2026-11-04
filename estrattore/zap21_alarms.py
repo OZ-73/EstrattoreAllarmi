@@ -1102,6 +1102,8 @@ DEFAULT_RULES = dict(
                       'AL_KVent2': dict(uno_di=['V_Ventilazione2', 'K_Ventilazione2'])},
              statiche_false_nomi=['Simboli.Pres_*', 'MSG.AL_K*', 'MSG.AL_V*', 'MSG.AL_ErroreSondaAux', 'TON_RitCtrl*'],
              nota='regolatori di temperatura: i Pres_* (simboli collegati) partono da FALSE'),
+        dict(nome=['Inverter*'], ruolo='attuatore', segnaposto_valori=dict(LErrorCode='Err_Code'),
+             nota='inverter: il codice errore (elenco di testi) e\' un valore runtime, nel testo compare come Err_Code'),
         dict(nome=['Raddr*', 'Dosatric*', 'Coperchi*', 'Moviment*', 'MovT_*', 'GalvMov*', 'Ultrasuon*',
                    'Livell*', 'Pomp*', 'Carro*', 'Trasf*', 'ModuloTrasf*', 'Rotobar*', 'Scrubber*', 'Chiller*',
                    'Analog*', 'Strument*', 'Inverter*', 'Pesatura*'], ruolo='attuatore',
@@ -1353,6 +1355,10 @@ def _uniq(xs):
 def render_field(info, op, tlists, tl_id, lang=None):
     k = op['kind']
     dom = info.get('domain')
+    if k == 'default':
+        for nm_, lab_ in (CURRENT.get('segnaposto_valori') or {}).items():
+            if str(op.get('text') or '').startswith(nm_):
+                return '<%s>' % lab_
     if (k != 'const' and 'string' in (info.get('format') or '').lower() and not os.environ.get('ZDOTSREF')
             and re.match(r'L?AppStr', str(op.get('text') or ''))):
         # riferimento allo schema non ricavabile: niente '...' (regola di Oscar), campo vuoto
@@ -1875,7 +1881,8 @@ def extract(path):
                             v_['owner'] = cur
                 FRAME_CACHE.clear()
         an = alarm_nets.get((cur, parts[-1]))
-        if an is None:
+        blocco_leggibile_ = bool(cur) and any(o_ == cur for (o_, i_) in alarm_nets)
+        if an is None and not blocco_leggibile_:
             cands = [v for (o, i), v in alarm_nets.items() if i == parts[-1]]
             sigs = {tuple(sorted((k, x['text']) for k, x in v['args'].items() if x['kind'] != 'none')) for v in cands}
             if cands and len(sigs) == 1:
@@ -1925,6 +1932,7 @@ def extract(path):
         # i dati dei DB non tolgono l'allarme, salvo i bit di configurazione dei PosEV (= presenza dei sensori)
         rule_ = rule_for(cur)
         CURRENT['dbval_fallback'] = not rule_field(cur, 'dati_config_escludono')
+        CURRENT['segnaposto_valori'] = rule_field(cur, 'segnaposto_valori') or {}
         CURRENT['latch_check'] = is_actuator(cur)
         CURRENT['latch_used'] = False
         # blocco usato come segnaposto: nessuno degli ingressi richiesti collegato (es. CtrlK senza V ne' K)
@@ -2090,7 +2098,11 @@ def extract(path):
                     sds[int(m.group(1))] = ro
         else:
             if not CURRENT.get('srv'):        # servizi: l'uso si decide dalla regola dei comandi .Inc/.Start
-                warn.append('rete Program_Alarm %s non trovata in %s' % (parts[-1], cur))
+                if blocco_leggibile_:
+                    warn.append('allarme dichiarato nel blocco %s ma mai richiamato nel suo codice (non puo\' scattare)' % cur)
+                    CURRENT['not_activatable'] = True
+                else:
+                    warn.append('rete Program_Alarm %s non trovata in %s' % (parts[-1], cur))
         if CURRENT.get('acc_dead') and act_ and not os.environ.get('ZNOSIGNEVER'):
             CURRENT['not_activatable'] = True
             warn.append("non attivabile: nessuna delle condizioni che compongono il numero dell'allarme puo' "
