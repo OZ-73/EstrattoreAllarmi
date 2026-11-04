@@ -1217,6 +1217,7 @@ SRV_USED = {}
 DOVE_OWNER = {}      # id(argomenti della chiamata) -> blocco da mostrare nella colonna Dove (chiamata trovata come riserva)
 OWNER_CONTS = {}      # blocco -> software (CPU) che ne contengono una copia
 OWNER_MULTI_CPU = set()   # (blocco, 'Arr[n]', software)
+COPIE_DIVERSE = {}       # blocco -> descrizione delle copie (CPU) con contenuto diverso
 OWNER_MULTI = set()   # (blocco, 'Arr[n]') richiami di elementi di array di multi-istanze riconosciuti nelle reti
 COSTANTI = {}   # costanti utente incontrate nel codice (nome -> valore), es. NumVasche
 CURRENT = {}   # contesto dell'allarme in corso di composizione (es. nome CPU per $$CpuName$$)
@@ -1759,6 +1760,26 @@ def extract(path):
     multi_cpu = {(c_['owner'], c_['inst'], c_.get('cont')): c_ for c_ in multi_all}
     OWNER_MULTI_CPU.clear()
     OWNER_MULTI_CPU.update((c_['owner'], c_['inst'], c_.get('cont')) for c_ in multi_all if c_.get('inst') and '[' in str(c_['inst']))
+    # copie dello stesso blocco in CPU / software unit diverse con contenuto diverso (reti, richiami di allarmi)
+    COPIE_DIVERSE.clear()
+    try:
+        per_ = {}
+        for c_ in calls:
+            if c_.get('cont') is None or not c_.get('owner'):
+                continue
+            d_ = per_.setdefault(c_['owner'], {}).setdefault(c_['cont'], dict(reti=set(), pa=set()))
+            if c_.get('pos') is not None:
+                d_['reti'].add(c_['pos'])
+            if c_['callee'] == 'Program_Alarm' and c_.get('inst'):
+                d_['pa'].add(str(c_['inst']))
+        for ow_, cs_ in per_.items():
+            if len(cs_) < 2 or str(ow_).startswith('blocco#'):
+                continue
+            sets_ = {frozenset(v_['pa']) for v_ in cs_.values()}
+            if len(sets_) > 1:
+                COPIE_DIVERSE[ow_] = {k_: sorted(v_['pa']) for k_, v_ in cs_.items()}
+    except Exception:
+        pass
     CALLS_ALL[:] = calls
     UNNAMED_USED.clear()
     INST_INDEX.clear()
@@ -1936,6 +1957,13 @@ def extract(path):
             # chiamante = blocco che contiene davvero la chiamata (anche quando e' stata trovata come riserva)
             chain.append((c['callee'], c['args'], c.get('owner') or cur, p))
             cur = c['callee']
+        for el_ in chain:
+            if el_[0] in COPIE_DIVERSE:
+                m_ = "versioni diverse del blocco %s nelle CPU/software unit del progetto (%s): verificare quale vale" % (
+                    el_[0], '; '.join('%s: %d allarmi (%s)' % (cpu_names.get(k_, k_), len(v_), ', '.join(v_)[:70])
+                                      for k_, v_ in sorted(COPIE_DIVERSE[el_[0]].items(), key=lambda t_: str(t_[0]))))
+                if m_ not in warn:
+                    warn.append(m_)
         if not chain or chain[-1][0] != cur:
             chain.append((cur, {}, chain[-1][0] if chain else None, None))
         # elementi di array di multi-istanze (All[30]): richiamati se una rete li usa come istanza
