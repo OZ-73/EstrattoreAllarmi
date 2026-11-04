@@ -1374,6 +1374,22 @@ def _uniq(xs):
     return out
 
 
+def _controlla_lista(info, op):
+    """elenco di testi incoerente col dato: variabile LTipo<X> mostrata con l'elenco Tipi_<Y> con X e Y diversi
+    (es. LTipoCoperchio con Galv_Tipi_Pompa: elenco sbagliato nel testo dell'allarme)"""
+    try:
+        tl = str(info.get('textlist') or '')
+        m1 = re.search(r'Tipi_([A-Za-z]+)$', tl)
+        m2 = re.match(r'^(?:L|Nr)?Tipo([A-Z][A-Za-z]+)$', str(op.get('text') or '').split(' ')[0])
+        if not (m1 and m2 and op.get('kind') in ('const', 'alts')):
+            return
+        x, y = m1.group(1).lower(), m2.group(1).lower()
+        if x != y and x not in y and y not in x:
+            CURRENT.setdefault('liste_inc', set()).add("elenco di testi incoerente: %s con l'elenco %s (probabile errore nel testo dell'allarme)" % (op['text'].split(' ')[0], tl))
+    except Exception:
+        pass
+
+
 def render_field(info, op, tlists, tl_id, lang=None):
     k = op['kind']
     dom = info.get('domain')
@@ -1394,6 +1410,7 @@ def render_field(info, op, tlists, tl_id, lang=None):
             return CURRENT.get('cpu') or '<nome CPU>'
         return '<%s>' % kw
     if dom == 'AlarmTextTextList':
+        _controlla_lista(info, op)
         for nm_, lab_ in (CURRENT.get('segnaposto_valori') or {}).items():
             if k != 'const' and fnmatch.fnmatchcase(str(info.get('textlist') or ''), nm_):
                 return lab_         # valore scelto a runtime (es. codice errore dell'inverter): segnaposto della regola
@@ -1418,6 +1435,10 @@ def render_field(info, op, tlists, tl_id, lang=None):
     if k == 'const':
         return str(op['value']).strip("'")
     if k == 'none':
+        if 'string' in (info.get('format') or '').lower():
+            # campo stringa con parametro non collegato: a runtime resta vuoto
+            CURRENT.setdefault('liste_inc', set()).add('campo stringa SD_%s non collegato nel richiamo del Program_Alarm: nel testo resta vuoto' % info.get('sd'))
+            return ''
         return '<non collegato>'
     if k == 'default':
         return '<%s>' % op['text']          # parametro non collegato: e' un problema, resta visibile
@@ -1724,6 +1745,11 @@ def extract(path):
         elif c_.get('cont') is None and c_.get('pos') is not None and pos_cont.get(c_.get('owner')):
             # rete isolata con intestazione non leggibile: stessa copia della rete risolta piu' vicina
             c_['cont'] = min(pos_cont[c_['owner']], key=lambda t_: abs(t_[0] - c_['pos']))[1]
+    # DB con lo stesso nome in piu' CPU (Allarmi_BOOL_DB): la chiamata del DB vale per la CPU in cui si trova
+    by_db_cpu = {}
+    for c_ in calls:
+        if c_['inst_kind'] == 'AufDBBlock' and c_['inst'] and c_.get('cont') is not None:
+            by_db_cpu[(c_['cont'], c_['inst'])] = c_
     OWNER_CONTS.clear()
     for c_ in multi_all:
         if c_.get('cont') is not None:
@@ -1817,11 +1843,13 @@ def extract(path):
         _ix = [int(m_.group(1)) for m_ in _ix if m_]
         CURRENT['index'] = _ix[-1] if _ix else None
         CURRENT['cpu'] = cpu_names.get(r.get('cpu_obj'))
+        CURRENT['liste_inc'] = set()
         CURRENT['memo'] = {}
-        fb = fb_of_db.get(db)
+        call_db = by_db_cpu.get((r.get('cpu_obj'), db)) or by_db.get(db)
+        fb = call_db['callee'] if call_db is not None else fb_of_db.get(db)
         chain, cur = [], fb
-        if db in by_db:
-            chain.append((fb, by_db[db]['args'], by_db[db]['owner'], db))
+        if call_db is not None:
+            chain.append((fb, call_db['args'], call_db['owner'], db))
         else:
             warn.append('chiamata del DB %s non trovata' % db)
         if cur is None and len(parts) > 1:
@@ -1838,7 +1866,7 @@ def extract(path):
         # 'Reg\\Reg[9]\\...': il primo e' il nome dell'array, non un'istanza
         parts_walk = [p for k_, p in enumerate(parts_walk)
                       if not (k_ + 1 < len(parts_walk) and parts_walk[k_ + 1].startswith(p + '['))]
-        called = db in by_db
+        called = call_db is not None
         for k_p, p in enumerate(parts_walk):
             cpu_c = r.get('cpu_obj')
             has_copy_ = cpu_c is not None and cpu_c in OWNER_CONTS.get(cur, ())
@@ -1922,7 +1950,7 @@ def extract(path):
                         return True
                     base_u = p.split('[')[0]
                     if sum(1 for (o3, i3, c3) in OWNER_MULTI_CPU if o3 == caller and c3 == cpu_u
-                           and i3.split('[')[0] == base_u) >= 3:
+                           and i3.split('[')[0] == base_u) >= 1:
                         return False
                 if (caller, p) in OWNER_MULTI:
                     return True
@@ -2342,6 +2370,8 @@ def extract(path):
                 missing.append(lang_name(lc))
         if missing and tpl is not None:
             warn.append('testo non tradotto in: %s' % ', '.join(missing))
+        for q_ in sorted(CURRENT.get('liste_inc') or ()):
+            warn.append(q_)
         # avvisi gia' verificati dall'utente (file --verificati): restano visibili ma marcati, e solo se identici
         vkey = '%s|%s|%s' % (cpu_names.get(r.get('cpu_obj')), db, r['name'])
         verified = [w_ for w_ in warn if w_ in VERIFIED.get(vkey, {})]
