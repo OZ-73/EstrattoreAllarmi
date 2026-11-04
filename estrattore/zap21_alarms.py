@@ -1770,6 +1770,7 @@ def extract(path):
             c_['cont'] = min(pos_cont[c_['owner']], key=lambda t_: abs(t_[0] - c_['pos']))[1]
     # nome dell'istanza ambiguo: la lettura alternativa vale solo se il nome cercato manca nelle reti lette per primo
     alarm_nets_alt_cpu, alarm_nets_alt = {}, {}
+    LEAF_PRIMARI = {i_ for (o_, i_) in alarm_nets}
     for c_ in ALT_NETS:
         alarm_nets_alt_cpu.setdefault((c_['owner'], c_['inst'], c_.get('cont')), c_)
         alarm_nets_alt.setdefault((c_['owner'], c_['inst']), c_)
@@ -2059,7 +2060,7 @@ def extract(path):
                             v_['owner'] = cur
                 FRAME_CACHE.clear()
         an = alarm_nets_cpu.get((cur, parts[-1], r.get('cpu_obj'))) or alarm_nets.get((cur, parts[-1]))
-        if an is None and cur:
+        if an is None and cur and parts[-1] not in LEAF_PRIMARI:
             # tabella di identificatori ambigua: il nome dell'allarme e' quello di una lettura alternativa della rete
             an = alarm_nets_alt_cpu.get((cur, parts[-1], r.get('cpu_obj'))) or alarm_nets_alt.get((cur, parts[-1]))
         blocco_leggibile_ = (bool(cur) and not any(w_.startswith('chiamata') and 'non trovata in' in w_ for w_ in warn)
