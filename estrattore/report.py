@@ -40,6 +40,8 @@ CATEGORIES = [
      lambda w: w.startswith('elenco di testi incoerente')),
     ('stringa_vuota', 'Campo stringa non collegato: resta vuoto nel testo', 2,
      lambda w: w.startswith('campo stringa SD_')),
+    ('versioni_blocco', 'Versioni diverse dello stesso blocco in CPU o software unit diverse', 2,
+     lambda w: w.startswith('versioni diverse del blocco')),
     ('non_collegato', 'Parametro non collegato o valore non determinato', 1, None),
     ('nomi', 'Nome del sensore e posizione non concordano', 2, lambda w: w.startswith('nomi')),
     ('rete_non_trovata', 'Rete dell\'allarme non trovata: testo da verificare in TIA', 2,
