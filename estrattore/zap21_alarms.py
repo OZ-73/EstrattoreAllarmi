@@ -1516,11 +1516,15 @@ def _net_number(owner, pos):
     try:
         # piu' copie dello stesso blocco (una per CPU): le reti si contano nella copia di pos
         E_ = DB_CTX.get('E')
-        cp = block_cont(E_, pos) if E_ is not None and pos in ps else None
-        if cp is not None:
-            same = [q for q in ps if block_cont(E_, q) == cp]
-            if pos in same:
-                ps = same
+        if E_ is not None and pos in ps:
+            cs = {q: block_cont(E_, q) for q in ps}
+            known = [(q, c_) for q, c_ in cs.items() if c_ is not None]
+            if known:
+                near = lambda q: cs[q] if cs[q] is not None else min(known, key=lambda t_: abs(t_[0] - q))[1]
+                cp = near(pos)
+                same = [q for q in ps if near(q) == cp]
+                if pos in same:
+                    ps = same
     except Exception:
         pass
     return (ps.index(pos) + 1) if pos in ps else None, len(ps)
@@ -1679,9 +1683,16 @@ def extract(path):
     for c_ in calls:
         if c_.get('cont') is not None:
             conts_by_owner.setdefault(c_['owner'], set()).add(c_['cont'])
+    pos_cont = {}
+    for c_ in calls:
+        if c_.get('cont') is not None and c_.get('pos') is not None:
+            pos_cont.setdefault(c_['owner'], []).append((c_['pos'], c_['cont']))
     for c_ in calls:
         if c_.get('cont') is None and len(conts_by_owner.get(c_.get('owner'), ())) == 1:
             c_['cont'] = next(iter(conts_by_owner[c_['owner']]))
+        elif c_.get('cont') is None and c_.get('pos') is not None and pos_cont.get(c_.get('owner')):
+            # rete isolata con intestazione non leggibile: stessa copia della rete risolta piu' vicina
+            c_['cont'] = min(pos_cont[c_['owner']], key=lambda t_: abs(t_[0] - c_['pos']))[1]
     OWNER_CONTS.clear()
     for c_ in multi_all:
         if c_.get('cont') is not None:
