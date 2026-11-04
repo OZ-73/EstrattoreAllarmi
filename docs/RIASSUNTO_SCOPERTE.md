@@ -1,0 +1,60 @@
+# Estrattore Allarmi Siemens — riassunto delle scoperte (stato al 04/11/2026)
+
+Documento unico che riassume e sostituisce come punto di partenza i file `zap21_scoperte_allarmi.md`, `zap21_scoperte_allarmi_seguito.md` (sez. 11-33) e `zap21_scoperte_allarmi_seguito_34.md` (sez. 34-36). Quei file restano come dettaglio storico; qui c'è quello che serve per riprendere il lavoro.
+
+## 1. Cos'è e come si usa
+- App Windows (tkinter + openpyxl) che legge direttamente `.zap20/.zap21` (ma anche `.zap17/.zap19`) del TIA Portal, senza Openness, e risolve i testi dei Program_Alarm in tutte le lingue del progetto. Repository privato `OZ-73/EstrattoreAllarmi`; l'exe lo crea la GitHub Action "Crea exe" a ogni push su `main` (Releases v1.<n>).
+- File: `estrattore/zap21_alarms.py` (motore), `regole.py` (regole predefinite + file aziendale/progetto), `report.py` (controlli, Excel), `app.py` (interfaccia).
+- Progetti di prova: Ga1900 (galvanica, PLC_Main + 7 CPU carri), SLB2500 (.zap20, Software Unit), Comipont2600, OMB2600 (solo italiano), più G2290/GH2100/Sup2100 per casi particolari.
+
+## 2. Formato del file (verificato)
+- `System/PEData.plf` contiene pezzi zlib; `expand()` li decomprime. ID oggetto a 32 bit (`<id32> 00 00 00 00`). Documenti XML > 128 KB spezzati su più record (continuano negli ID N+1, N+2…).
+- Testi per lingua: ogni oggetto (tipo e istanza) ha blocchi con strutture per LCID; LCID 0xFFFF = forma neutra. L'override dell'istanza (lucchetto) è un LCID reale nel primo blocco dell'istanza. Lingua base = LCID più frequente nei testi dei tipi. Lingue attive dal record del progetto; testo non tradotto = `null` + avviso solo per le lingue attive.
+- Elenchi di testi: intestazione `Range N` che **segue** il testo della voce; voci a valore singolo hanno la precedenza sugli intervalli letti male; elenchi citati con ID vecchio si ritrovano per nome.
+- Classe: dal record del tipo (ID tipo = intestazione dell'oggetto) o dell'istanza (ha precedenza).
+- CPU: `03 20 01 00 1c 10 10 00 <id>` = software della CPU; stessi nomi di blocco esistono in ogni CPU con codice diverso (copie per CPU: contenitore del blocco = rif. (3, 0x1c)).
+- Cartelle e Software Unit: cartelle = record `ProgramBlocksFolder.Subfolder` (nome, padre, figli); Software Unit = record `ProgramUnit` con l'elenco degli ID blocco. Nella colonna "Dove" si mostra `unità/cartelle/blocco`. I blocchi alla radice (es. i `Campo` dei carri Ga1900, che non hanno Software Unit) non hanno percorso: è corretto.
+- Proprietario di una rete = ID proprio del documento subito dopo quello del blocco; il riferimento "4a 20 … 01 10 22 00" può citare il blocco precedente.
+- Valori iniziali dei DB (cDBM / cDBM_Campo, little-endian) letti dall'immagine di memoria; offset dei membri dalle tabelle ident.
+
+## 3. Motore: come si risolve un testo
+- Interprete del flusso dati KOP + SCL: assegnazioni con condizione, varianti correlate, MOVE, TON (Q ≤ IN), SR/RS, accumulatori (Add su se stesso parte da 0), REF/deref, GetSymbolName/GetInstanceName, FOR su istanze indicizzate (`Carro[1..NumCarri]`).
+- Segnaposto per valori a runtime secondo il formato del campo (`x`, `x.xx`, `16#x`…); regola `segnaposto_valori` per nomi/elenchi particolari (inverter: `Err_Code`).
+- Riferimento allo schema: nome simbolo collegato direttamente; con due sensori RifSym/SumRifSym scrivono nella struct HMI; HMI_opz non collegato = NULL. Se non esiste, campo vuoto (mai "…").
+- Allarme "dichiarato ma mai richiamato nel codice del blocco" = non attivabile, mai attribuito ad altri blocchi.
+- Allarmi esclusi dal perimetro: oggetti tecnologici (assi MC) e allarmi automatici S7-GRAPH.
+- Istanze calcolate al volo (G2290, TIA17): piano B (tutte le voci dell'elenco), non si investe oltre.
+
+## 4. Regole di Oscar (principi)
+- Attuatori (PosEV, CtrlK, AccMot, inverter, EVM, tutti i blocchi campo galvanica, carri, trasferitori, RotK): se manca il collegamento fisico l'allarme **non viene generato**. Blocchi di gestione (CicloJB, Servizi) trattati a parte. Gli altri (PA_Singolo, ManutenzionePredittiva, Testa_*) sempre generabili.
+- I **dati macchina** non tolgono l'allarme (si tengono solo quelli che servono a comporre i testi: numero vasca, numero istanza). Eccezioni: PosEV/RotK con word `Config` (= presenza sensori) e controlli sui dati impostati sempre tenuti.
+- Un FALSE sul segnale (promemoria) o sull'EN della chiamata (blocco bypassato) toglie l'allarme. Simboli/testi con `#` = non più usati.
+- Classi: "Ausiliari Disinseriti" = Emergenza; funghi e porte aperte = Anomalie.
+- Riserve (istanze non richiamate) non sono incoerenze; incoerenza = richiamo a testo inesistente. Un array di istanze (`Allarmi_BOOL`) può avere copie diverse per CPU: conta il richiamo nella CPU giusta.
+- Servizi: contapezzi usato se c'è un set di `.Inc`; cronometri/contaore se c'è `.Start`.
+
+## 5. Tabelle per blocco (`DEFAULT_RULES['blocchi']`, campo `allarmi`)
+Chiave = fine del nome istanza dell'allarme; `richiede` (tutti gli ingressi collegati), `uno_di` (almeno uno), `varianti` (per valore di una variabile: quali ingressi). I predefiniti in `regole.py` rispecchiano il motore; `VERSIONE_PREDEFINITI` (ora 10) fa aggiornare in automatico il file aziendale.
+- **PosEV**: posizioni dai collegamenti XPos1/XPos2; controllo che la `Config` non discordi dai collegamenti.
+- **CtrlK**: AL_V richiede V, AL_KOn/KOff richiedono K, uno dei due almeno; W_Spento sempre attivo (PowerON).
+- **Regolatori**: presenza di riscaldamento/ausiliario/raffreddamento dalle uscite; allarmi K solo con il feedback collegato; `W_NoCondRaff` solo con feedback. I testi K usano `LNrAllarmeK` (= 1: "Feedback Mancante …"); l'accorgimento `TON_RitCtrl*` è stato **tolto** il 04/11 (i K funzionano come PosEV: l'allarme esiste solo se l'ingresso è collegato).
+- **Pompe**: `AG_Emerg` richiede `EmergenzaOK`, `PO_AL_Flux` richiede `FlussostatoOK`; livello vasca sempre attivo, con controllo di coerenza (vasche > `NumVasche` = segnaposti per i nomi, ignorate).
+- **Livelli**: LivelliRabbocco/RabbAna dagli ingressi/uscite collegati, dati macchina ignorati.
+- **Dosatrice / Rotobarile**: come CtrlK (V, K); serbatoio vuoto sempre attivo.
+- **Coperchi** (nuovo 04/11): due aperture (`XApertura`, `XAperturaB`, come PosEV), una chiusura (`XChiusura`; `XChiusuraB` non esiste); `AL_K` come CtrlK (uno tra V e K; nessuno = elettrovalvola, niente allarme); i tipi di coperchio nei testi vengono da `cDBM_Campo`.
+- **Inverter**: numero istanza da `NrElencoIstanze`; codice errore = segnaposto `Err_Code`.
+
+## 6. App e controlli
+- Schede: Allarmi, Controlli, Traduzioni, Componenti, Domande. Filtro "Tipi di avviso" (traduzioni, riferimenti a schema, ingressi scollegati…), tooltip con il testo completo della cella, spunte "verificato", file regole aziendale (accanto all'exe) e di progetto.
+- Colonna "Dove": `[CPU] › unità/cartelle/blocco: istanza › … › blocco chiamato`, senza numero di rete (l'ordine delle reti nel file non coincide sempre con quello di TIA).
+- Controlli: ingresso senza riferimento, riferimento incrociato, testo duplicato, ingresso non sorvegliato, nome sensore incrociato, collegamento HMI, ortografia (dizionario aziendale), livello pompa, config PosEV.
+
+## 7. Risultati di riferimento
+Ga1900 ~1620 allarmi richiamati; SLB2500 247; Comipont 52; OMB2600 111 (tutti risolti, 0 fuori elenco). Il 04/11 il confronto prima/dopo di Dove+Coperchi non ha cambiato altri campi su nessun progetto.
+
+## 8. Aperto
+- Tabelle degli altri blocchi (Chiller, Scrubber, Raddrizzatore…).
+- Testi Off/On dei Coperchi da verificare; Reg[1]/StazioneCS.
+- Hack residuo `statiche_false_nomi` per `Simboli.Pres_*`, `MSG.AL_K*`, `MSG.AL_V*`, `MSG.AL_ErroreSondaAux` (TON_RitCtrl già tolto).
+- Numero di rete = ordine reale dei segmenti TIA (oggi non mostrato).
+- Allarmi senza percorso: restano solo blocchi senza cartella/unità (da confermare con Oscar su un esempio, es. `Campo_Scrubber` Ga1900, `Campo_Trasferitori` SLB).
