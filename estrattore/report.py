@@ -19,6 +19,7 @@ except ImportError:
 CATEGORIES = [
     # (codice, descrizione, gravita', funzione che riconosce l'avviso)
     ('testo_assente', 'Richiamo a un testo assente nell\'elenco', 1, None),
+    ('testo_vuoto', 'Allarme richiamato con testo vuoto', 1, None),
     ('testo_dismesso', 'Testo segnato con # (non più usato) ma l\'allarme può scattare', 1, None),
     ('ingresso_senza_rif', 'Ingresso senza riferimento allo schema nel nome del simbolo', 1, None),
     ('livello_pompa', 'Pompa associata a una vasca senza nessuna fonte di livello', 2, None),
@@ -35,6 +36,10 @@ CATEGORIES = [
      lambda w: w.startswith('nome sensore incrociato')),
     ('ingresso_logica', 'Ingresso del simbolo collegato tramite logica senza blocco simbolo', 1,
      lambda w: w.startswith('ingresso ') and 'logica' in w),
+    ('lista_incoerente', 'Elenco di testi incoerente col dato mostrato (probabile errore nel testo dell\'allarme)', 1,
+     lambda w: w.startswith('elenco di testi incoerente')),
+    ('stringa_vuota', 'Campo stringa non collegato: resta vuoto nel testo', 2,
+     lambda w: w.startswith('campo stringa SD_')),
     ('non_collegato', 'Parametro non collegato o valore non determinato', 1, None),
     ('nomi', 'Nome del sensore e posizione non concordano', 2, lambda w: w.startswith('nomi')),
     ('rete_non_trovata', 'Rete dell\'allarme non trovata: testo da verificare in TIA', 2,
@@ -214,6 +219,8 @@ def checks_of(a):
     """[(codice, gravita', testo dell'avviso)] per un allarme richiamato e generabile"""
     out = []
     texts = all_texts(a)
+    if not any((t or '').strip() for t in texts):
+        out.append(('testo_vuoto', 1, 'Allarme senza testo nel progetto (testo vuoto)'))
     for t in texts:
         if re.match(r'\s*#', t or ''):
             out.append(('testo_dismesso', 1, 'Testo segnato con # (non più usato) ma l\'allarme può scattare: '

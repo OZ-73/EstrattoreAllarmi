@@ -52,6 +52,12 @@ Chiave = fine del nome istanza dell'allarme; `richiede` (tutti gli ingressi coll
 - Colonna "Dove": `[CPU] › unità/cartelle/blocco: istanza › … › blocco chiamato`, senza numero di rete (l'ordine delle reti nel file non coincide sempre con quello di TIA).
 - Controlli: ingresso senza riferimento, riferimento incrociato, testo duplicato, ingresso non sorvegliato, nome sensore incrociato, collegamento HMI, ortografia (dizionario aziendale), livello pompa, config PosEV.
 
+## 6b. Alm2200 (05/11) e correzioni generali
+- DB con lo stesso nome in più CPU (`Allarmi_BOOL_DB` in PLC_Main, PLC_Carro01, PLC_Scrubber): la chiamata del DB e l'FB (anche con nome qualificato `Carri_Gen.Allarmi_BOOL`) valgono per la CPU dell'allarme; prima valeva l'ultima trovata, quindi i carri usavano l'elenco e i richiami del PLC_Main (testi "non in elenco", vuoti).
+- Copia del blocco nella CPU dell'allarme: contano solo le sue reti anche se ne riconosciamo poche (soglia da 3 a 1).
+- Campo stringa non collegato nel richiamo del Program_Alarm: testo vuoto (non più `<non collegato>`) + avviso "stringa_vuota" (da verificare).
+- Nuovi controlli: `lista_incoerente` (es. `LTipoCoperchio` mostrato con l'elenco `Galv_Tipi_Pompa` nel testo dell'allarme K del Coperchio di Alm2200: errore del progetto, gli allarmi mostrano "Spruzzi/Rabbocco"), `testo_vuoto` (allarme richiamato senza testo).
+
 ## 7. Risultati di riferimento
 Ga1900 ~1620 allarmi richiamati; SLB2500 247; Comipont 52; OMB2600 111 (tutti risolti, 0 fuori elenco). Il 04/11 il confronto prima/dopo di Dove+Coperchi non ha cambiato altri campi su nessun progetto.
 
