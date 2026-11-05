@@ -15,7 +15,7 @@ import yaml
 NOME_AZIENDALE = 'regole_aziendali.yaml'
 RUOLI = ('attuatore', 'gestione', 'generico')
 CAMPI_BLOCCO = {'nome', 'ruolo', 'dati_config_escludono', 'richiede_uno_di', 'statiche_iniziali_false', 'statiche_false_nomi', 'allarmi',
-                'default_ingressi', 'segnaposto_valori', 'nota', 'chi', 'data', 'origine'}
+                'default_ingressi', 'segnaposto_valori', 'variabili_pilota', 'nota', 'chi', 'data', 'origine'}
 GENERALI = {
     'false_su_segnale': ('promemoria', 'ignora'),
     'false_su_EN': ('blocco_bypassato', 'ignora'),
@@ -70,6 +70,9 @@ INTESTAZIONE = """\
 #   false_su_segnale: promemoria (segnale collegato a FALSE -> allarme non generato) | ignora
 #   false_su_EN:      blocco_bypassato (FALSE sull'abilitazione della chiamata) | ignora
 #   blocchi_sconosciuti: chiedi (domanda nella scheda Domande, intanto generico) | generico
+# "variabili_pilota" (campo di un blocco): lista di nomi (con * ?) di variabili che, quando una variabile del blocco
+# e' assegnata in piu' punti, vincono sulle altre. Esempio: variabili_pilota: ['PRI.*'] -> se una delle assegnazioni
+# e' PRI.NrIstanza, vale quella. Se piu' alternative corrispondono, l'ambiguita' resta (avviso "uso ambiguo").
 # "scelte_assegnazioni": per le variabili di un blocco assegnate in piu' punti (il testo dipende da quale vale):
 #   - {blocco: Inverter*, variabile: LNrIstanza, sorgente: NrIstanza}
 # Si crea dalla scheda Domande ("Usi ambigui"). Senza scelta il testo resta un segnaposto con un avviso.

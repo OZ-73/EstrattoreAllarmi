@@ -924,6 +924,17 @@ def resolve_operand(op, chain, assigns=None, notes=None):
                                      % (name, ', '.join(sorted(t_ for _, t_ in uniq)), sc_))
                     op = pick_[0]
                     continue
+                pil_ = rule_field(fb, 'variabili_pilota')
+                if pil_ and not pick_:
+                    import fnmatch
+                    pats_ = [pil_] if isinstance(pil_, str) else list(pil_)
+                    pk_ = [s_ for s_ in srcs if any(fnmatch.fnmatchcase(s_['text'].lower(), str(p_).lower()) for p_ in pats_)]
+                    if pk_ and len({s_['text'] for s_ in pk_}) == 1:
+                        if notes is not None:
+                            notes.append('%s: tra le assegnazioni (%s) vale %s (variabile pilota)'
+                                         % (name, ', '.join(sorted(t_ for _, t_ in uniq)), pk_[0]['text']))
+                        op = pk_[0]
+                        continue
             if len(uniq) == 1:
                 if notes is not None:
                     notes.append('%s assegnata nel codice di %s (MOVE %s)' % (name, fb, srcs[0]['text']))
@@ -940,6 +951,8 @@ def resolve_operand(op, chain, assigns=None, notes=None):
             # assegnata nel codice SCL del blocco con un valore non determinabile staticamente: valore di runtime
             return dict(kind='runtime', text='%s (calcolata a runtime in %s)' % (name, fb))
         if level >= 0:
+            if '.' in op['text'] and op['text'].split('.')[0] == name:
+                return dict(kind='default', text="%s (valore non assegnato nel blocco: scritto altrove nel progetto)" % op['text'])
             return dict(kind='default', text='%s (parametro non collegato)' % name)
         return dict(kind='local', text='%s (variabile locale di %s)' % (name, fb))
     return op or dict(kind='none', text='(non collegato)')
