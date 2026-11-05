@@ -2717,8 +2717,22 @@ def project_tree(E):
                 block_folder[U32.unpack(x)[0]] = own
         # software unit: ogni record 'ProgramUnit' elenca gli ID dei blocchi che contiene (versioni successive: unione)
         unit_of = {}
-        ms = [(m.start(), E[m.end():m.end() + m.group(1)[0] - 1]) for m in re.finditer(rb'\x0cProgramUnit([\x02-\x30])', E)]
-        ms = [(o, n) for o, n in ms if re.fullmatch(rb'[ -~]+', n)]
+        ms = []
+        for m in re.finditer(rb'\x0cProgramUnit', E):
+            # dopo il marcatore ci sono il nome e l'autore (OZ, oscar...) in ordine variabile: nome = la stringa tipo 'c01_Carro01'
+            # (prefisso numerico); in mancanza la prima stringa che non e' l'autore
+            fine = E.find(b'PLUSBLOCK', m.end(), m.end() + 200)
+            win = E[m.end():fine if fine > 0 else m.end() + 160]
+            toks = []
+            for t in re.finditer(rb'([\x03-\x30])([A-Za-z0-9_][A-Za-z0-9_ ]*)', win):
+                ln_, st_ = t.group(1)[0] - 1, t.group(2)
+                if len(st_) >= ln_ >= 2:
+                    toks.append(st_[:ln_])
+            nome = next((t_ for t_ in toks if re.fullmatch(rb'[A-Za-z]?\d{2}_[A-Za-z0-9_]+', t_)), None)
+            if nome is None and toks:
+                nome = toks[0]
+            if nome:
+                ms.append((m.start(), nome))
         for i, (o, n) in enumerate(ms):
             end = min(ms[i + 1][0] if i + 1 < len(ms) else o + 8000, o + 8000)
             for x in re.findall(rb'.\x10[\"\x02]\x00(....)\x00{4}', E[o:end], re.S):
