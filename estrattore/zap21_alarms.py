@@ -5047,6 +5047,10 @@ class Frame(object):
             if not ws:
                 # variabile di DB che nessun blocco scrive: resta al valore iniziale
                 return [(True, Rt('g:' + text, init=True))]
+        if text in COSTANTI and '.' not in text and '[' not in text:
+            # costante utente (es. NumVasche) usata nel codice SCL: vale il suo valore, cosi' le condizioni
+            # (IF NrVascaIni <= NumVasche) si decidono invece di lasciare aperti entrambi i rami
+            return [(True, COSTANTI[text])]
         return [(True, Rt('g:' + text))]
 
     def initial(self, name, depth=0):
