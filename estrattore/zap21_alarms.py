@@ -942,6 +942,14 @@ def resolve_operand(op, chain, assigns=None, notes=None):
                                          % (name, ', '.join(sorted(t_ for _, t_ in uniq)), pk_[0]['text']))
                         op = pk_[0]
                         continue
+            seq_ = rule_field(fb, 'assegnazioni_sequenziali')
+            if seq_:
+                import fnmatch
+                pq_ = [seq_] if isinstance(seq_, str) else list(seq_)
+                if any(fnmatch.fnmatchcase(name.lower(), str(p_).lower()) for p_ in pq_):
+                    # variabile riassegnata in tempi diversi per scopi diversi (es. PosEV: LTipo_PA per XPos1 e per
+                    # XPos2): le alternative sono le varianti del testo, non un uso ambiguo da chiedere
+                    tutte_calcolabili = True
             if len(uniq) == 1:
                 if notes is not None:
                     notes.append('%s assegnata nel codice di %s (MOVE %s)' % (name, fb, srcs[0]['text']))
@@ -1106,7 +1114,8 @@ DEFAULT_RULES = dict(
         dict(nome=['PosEV*'], ruolo='attuatore',
              allarmi={'AL_Contemp': dict(richiede=['XPos1', 'XPos2']),
                       'AL_CtrlMov': dict(uno_di=['XPos1', 'XPos2'])},
-             nota='sensori di posizione: contano i pin XPos1/XPos2 collegati (non i bit di Config)'),
+             assegnazioni_sequenziali=['LTipo_PA'],
+             nota='sensori di posizione: contano i pin XPos1/XPos2 collegati (non i bit di Config); LTipo_PA e\' riassegnata in sequenza (Pos1 e Pos2): non e\' un uso ambiguo'),
         dict(nome=['CtrlK*'], ruolo='attuatore', richiede_uno_di=['V', 'K'],
              allarmi={'AL_V': dict(richiede=['V']), 'AL_KOff': dict(richiede=['K']), 'AL_KOn': dict(richiede=['K'])},
              nota='V = controllo del salvamotore, K = controllo del teleruttore: AL_V e AL_KOff/AL_KOn solo se collegati; W_Spento dipende da PowerON e condizioni di marcia, quindi resta sempre attivo'),
