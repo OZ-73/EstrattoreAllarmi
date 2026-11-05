@@ -5523,6 +5523,10 @@ def interp_sig(chain, site):
         DBVAL['roots'] = set()
         FRAME_CACHE.clear()
         GLOBAL_FRAMES.clear()
+        # la cache di scl_value conserva i valori letti dai DB nella prima valutazione: va isolata, altrimenti il
+        # ricontrollo senza dati iniziali rilegge gli stessi valori (es. DM.Riscaldamento.Presente = FALSE)
+        memo_old_ = CURRENT.get('memo')
+        CURRENT['memo'] = {}
         try:
             BUDGET[0] = 20000
             fr2 = frames_for_chain(chain)
@@ -5531,6 +5535,10 @@ def interp_sig(chain, site):
         except (RecursionError, _Budget):
             f2 = False
         finally:
+            if memo_old_ is None:
+                CURRENT.pop('memo', None)
+            else:
+                CURRENT['memo'] = memo_old_
             DBVAL['off'] = False
             LATCH['on'] = False
             FRAME_CACHE.clear()
