@@ -71,6 +71,9 @@ Chiave = fine del nome istanza dell'allarme; `richiede` (tutti gli ingressi coll
 - **Controllo `rif_incrociato`** (Stesso riferimento su posizioni diverse): segnala solo Program_Alarm distinti con ingressi diversi che producono lo stesso riferimento. Le varianti On/Off o Mancante/Presente sono dello stesso allarme (un solo Program_Alarm, testo codificato dal blocco); piu' allarmi sullo stesso ingresso sono un errore strutturale del blocco, non segnalato qui. Limite: l'ingresso confrontato e' l'insieme degli ingressi collegati del blocco, non il segnale esatto che attiva l'allarme.
 - Allarmi 604-617 di Alm2200 con testi CL/CV uguali: `NrIstanza` non collegato nelle due chiamate MC_Analog (valore 0 -> "Carro: CL"): errore del progetto.
 
+- **Ordine reale dei segmenti** (05/11): nel file le reti di un blocco sono nell'ordine di creazione; un segmento spostato in TIA resta dov'e' stato creato (es. Campo_BacRotSpr di Alm2200: `LNrIstanza := NrCarro+20` creato dopo il richiamo di CtrlK Aspirazione 2, ma in TIA sta prima, segmento 8). L'ordine di visualizzazione e' un elenco di righe da 16 byte `4d 20 02 00 16 10 22 00 <ref> 00 00 00 00` (una per rete, a passo costante); ogni rete cita il proprio `<ref>` (`16 10 22 00 <ref>`) tra la fine dell'XML della rete precedente e l'inizio del suo XML. `net_order(E)` ricava le reti fuori ordine (sottosequenza crescente piu' lunga = reti ferme) e assegna alle altre una posizione subito dopo la rete che le precede (`ZNOORD=1` disattiva). Verificato su 4 segmenti di Alm2200 (2, 7, 8, 9). Effetto su OMB2600 (PLC_Scatolati 532, 533, 546, 547): il testo passa da "ON / OFF" a "ON" perche' il latch stNoRivetto ora e' letto dopo la sua assegnazione: da verificare con Oscar.
+- **Voci degli elenchi di testi**: la voce appartiene all'intestazione `Range N` che la precede (distanza < 130 byte); prima si prendeva la successiva, sbagliando quando due elenchi consecutivi hanno lo stesso valore (21 di `SU_Instances_MC_Analog` / `SU_Allarmi_BOOL`, 11 di `Allarmi_BOOL` in Ga1900).
+
 ## 7. Risultati di riferimento
 Ga1900 ~1620 allarmi richiamati; SLB2500 247; Comipont 52; OMB2600 111 (tutti risolti, 0 fuori elenco). Il 04/11 il confronto prima/dopo di Dove+Coperchi non ha cambiato altri campi su nessun progetto.
 
@@ -78,5 +81,5 @@ Ga1900 ~1620 allarmi richiamati; SLB2500 247; Comipont 52; OMB2600 111 (tutti ri
 - Verifica dello Scrubber su un progetto dove sia richiamato (negli esempi è bypassato).
 - Reg[1]/StazioneCS.
 - Hack residuo `statiche_false_nomi` per `Simboli.Pres_*`, `MSG.AL_K*`, `MSG.AL_V*`, `MSG.AL_ErroreSondaAux` (TON_RitCtrl già tolto).
-- Numero di rete = ordine reale dei segmenti TIA (oggi non mostrato).
+- Numero di rete mostrato = ordine di visualizzazione (oggi non mostrato; l'ordine reale e' ora usato solo nel flusso dati).
 - Allarmi senza percorso: restano solo blocchi senza cartella/unità (da confermare con Oscar su un esempio, es. `Campo_Scrubber` Ga1900, `Campo_Trasferitori` SLB).
