@@ -900,6 +900,7 @@ def resolve_operand(op, chain, assigns=None, notes=None):
             op = dict(kind='const', text=str(v), value=str(v))
             continue
         srcs = assigns.get((fb, op['text'])) or assigns.get((fb, name))
+        tutte_calcolabili = False
         if srcs and len({(s_['kind'], s_['text']) for s_ in srcs}) > 1:
             # alternative: se una sola e' calcolabile (catena di chiamate / SCL), si usa quella
             # si sceglie solo se TUTTE le alternative sono calcolabili e danno lo stesso valore: un'alternativa
@@ -911,6 +912,7 @@ def resolve_operand(op, chain, assigns=None, notes=None):
                     res_[str(r_['value'])] = (s_, r_)
                 else:
                     all_ok = False
+            tutte_calcolabili = all_ok
             if all_ok and len(res_) == 1:
                 s_, r_ = next(iter(res_.values()))
                 if notes is not None:
@@ -949,7 +951,10 @@ def resolve_operand(op, chain, assigns=None, notes=None):
             for s_ in srcs:
                 if (s_['kind'], s_['text']) not in {(a_['kind'], a_['text']) for a_ in alts}:
                     alts.append(s_)
-            CURRENT.setdefault('ambigui', []).append((fb, name, sorted(t for _, t in uniq)))
+            # uso ambiguo solo se un'alternativa non e' calcolabile: se tutte danno un valore (es. PosEV: LTipo_PA vale
+            # Tipo_Pos1 o Tipo_Pos2 secondo la condizione), sono le varianti del testo e non c'e' nulla da scegliere
+            if not tutte_calcolabili:
+                CURRENT.setdefault('ambigui', []).append((fb, name, sorted(t for _, t in uniq)))
             return dict(kind='alts', alts=alts, text='%s (assegnata in piu\' punti: %s)'
                         % (name, ', '.join(sorted(t for _, t in uniq))))
         if SCL_ASSIGNS.get((fb, name)) or SCL_ASSIGNS.get((fb, op['text'])):
