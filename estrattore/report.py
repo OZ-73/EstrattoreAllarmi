@@ -99,6 +99,18 @@ def istanza_blocco(a):
     return '\\'.join(parts[:-1]) or (a.get('db') or '')
 
 
+_OPPOSTI = [{'on', 'off'}, {'mancante', 'presente'}, {'aperto', 'chiuso'}, {'apertura', 'chiusura'},
+            {'massimo', 'minimo'}, {'max', 'min'}, {'alto', 'basso'}, {'abilitato', 'disabilitato'}]
+
+
+def _parole_opposte(x, y):
+    """True se i due testi differiscono per una coppia di parole opposte (allarmi complementari:
+    stesso ingresso => stesso riferimento e' corretto; es. Mancante/Presente, Livello Massimo/Minimo
+    di un blocco astine, il cui riferimento punta al blocco intero)"""
+    d = {w.lower().strip('.,:;') for w in set(x.split()) ^ set(y.split())}
+    return any(d == c for c in _OPPOSTI)
+
+
 def _chiave_rif(r):
     m = re.match(r'([A-Za-z]+)(\d+)(.*)', r)
     return (m.group(1), int(m.group(2)), m.group(3)) if m else (r, 0, '')
@@ -411,7 +423,8 @@ class Risultato(object):
             for r, descr in uso.items():
                 ds = list(descr)
                 coppie = [(x, y) for i, x in enumerate(ds) for y in ds[i + 1:]
-                          if len(set(x.split()) ^ set(y.split())) == 2]
+                          if len(set(x.split()) ^ set(y.split())) == 2
+                          and not _parole_opposte(x, y)]
                 for x, y in coppie[:1]:
                     a = descr[x]
                     res.setdefault(id(a), []).append(('rif_incrociato', 1, 'Riferimento %s usato sia per "%s" sia per "%s"'
