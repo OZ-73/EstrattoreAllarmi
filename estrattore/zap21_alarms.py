@@ -1836,11 +1836,16 @@ def extract(path):
                 d_['reti'].add(c_['pos'])
             if c_['callee'] == 'Program_Alarm' and c_.get('inst'):
                 d_['pa'].add(str(c_['inst']))
-                d_.setdefault('poss', {})[c_['pos']] = c_.get('poss') or frozenset([str(c_['inst'])])
+                # reti senza nomi candidati (blocco proprietario incerto: es. allarmi InvTEL1_PA_* attribuiti
+                # per vicinanza a CtrlK) non si confrontano tra le copie
+                if c_.get('poss'):
+                    d_.setdefault('poss', {})[c_['pos']] = c_['poss']
         for ow_, cs_ in per_.items():
             if len(cs_) < 2 or str(ow_).startswith('blocco#'):
                 continue
-            ks_ = list(cs_)
+            ks_ = [k_ for k_ in cs_ if cs_[k_].get('poss')]
+            if len(ks_) < 2:
+                continue
             # copie diverse = allarmi che una copia ha e l'altra no (il numero di reti non conta: una CPU puo' avere
             # piu' copie dello stesso blocco in software unit diverse); un nome ambiguo vale se una delle letture combacia
             noms_ = {k_: set().union(*cs_[k_].get('poss', {}).values()) if cs_[k_].get('poss') else set() for k_ in ks_}
@@ -1850,7 +1855,7 @@ def extract(path):
                     if k1_ != k2_ and any(not (p_ & noms_[k2_]) for p_ in cs_[k1_].get('poss', {}).values()):
                         diverse_ = True
             if diverse_:
-                COPIE_DIVERSE[ow_] = {k_: sorted(v_['pa']) for k_, v_ in cs_.items()}
+                COPIE_DIVERSE[ow_] = {k_: sorted(cs_[k_]['pa']) for k_ in ks_}
     except Exception:
         pass
     CALLS_ALL[:] = calls
