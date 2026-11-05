@@ -337,12 +337,17 @@ def carica(path):
         else:
             generali[k] = v
     # stesso nome in due voci dello stesso file
+    # (e' un errore solo se le voci definiscono gli stessi campi: una voce con le tabelle e una generica col solo ruolo
+    #  convivono, per ogni campo vale la prima)
     visti = {}
     for b in blocchi:
+        sost = set(b) - {'nome', 'ruolo', 'nota', 'chi', 'data', '_file'}
         for n in b['nome']:
-            if n.lower() in visti:
-                errori.append('%s: "%s" compare in piu\' voci (vale la prima)' % (nome_f, n))
-            visti[n.lower()] = True
+            for s_ in visti.get(n.lower(), []):
+                if (sost & s_) or (not sost and not s_):
+                    errori.append('%s: "%s" compare in piu\' voci con gli stessi campi (vale la prima)' % (nome_f, n))
+                    break
+            visti.setdefault(n.lower(), []).append(sost)
     scelte = []
     for i, c in enumerate(d.get('scelte_assegnazioni') or [], 1):
         if isinstance(c, dict) and c.get('blocco') and c.get('variabile') and c.get('sorgente'):
