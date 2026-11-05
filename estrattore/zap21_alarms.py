@@ -2936,9 +2936,87 @@ def find_group(groups, pairs):
 FIND_GI = []
 
 
+_ORD_ROW = re.compile(rb'\x4d\x20\x02\x00\x16\x10\x22\x00(....)\x00\x00\x00\x00', re.S)
+_ORD_REF = re.compile(rb'\x16\x10\x22\x00(....)', re.S)
+
+
+def net_order(E):
+    """{posizione file della rete: posizione efficace}. Le reti di un blocco sono memorizzate in ordine di creazione,
+    non di visualizzazione (un segmento spostato resta dov'e'). L'ordine reale e' un elenco di riferimenti
+    (`4d 20 02 00 16 10 22 00 <ref> 00 00 00 00`, passo 16 byte) e ogni rete cita il proprio riferimento prima del
+    suo XML. Le posizioni del gruppo vengono riassegnate in ordine di visualizzazione: i confronti per posizione
+    (assegnazione prima del richiamo) restano validi."""
+    if os.environ.get('ZNOORD'):
+        return {}
+    runs, run_of = [], {}
+    cur, last = [], None
+    for m in _ORD_ROW.finditer(E):
+        if last is not None and m.start() == last + 16 and cur:
+            cur.append(m.group(1))
+        else:
+            if len(cur) >= 2:
+                runs.append(cur)
+            cur = [m.group(1)]
+        last = m.start()
+    if len(cur) >= 2:
+        runs.append(cur)
+    for ri, r in enumerate(runs):
+        for ix, ref in enumerate(r):
+            run_of.setdefault(ref, (ri, ix))
+    if not run_of:
+        return {}
+    spans = sorted([(m.start(), m.end()) for m in FLG_RE.finditer(E)] + [(m.start(), m.end()) for m in SCL_RE.finditer(E)])
+    groups = {}
+    prev_end = 0
+    for a, b in spans:
+        gap = E[max(prev_end, a - 1500):a]
+        refs = [r for r in (m.group(1) for m in _ORD_REF.finditer(gap)) if r in run_of]
+        if refs:
+            ri, ix = run_of[refs[-1]]
+            groups.setdefault(ri, []).append((a, ix))
+        prev_end = b
+    out = {}
+    for ri, lst in groups.items():
+        idxs = [ix for _, ix in lst]
+        if len(set(idxs)) != len(idxs):
+            continue                       # riferimenti non univoci: ordine non affidabile, resta quello del file
+        seq = [a for a, _ in sorted(lst, key=lambda t: t[1])]      # posizioni nell'ordine di visualizzazione
+        # reti che mantengono la posizione: sottosequenza crescente piu' lunga; le altre sono state spostate e
+        # prendono una posizione subito dopo la rete che le precede nell'ordine di visualizzazione
+        n = len(seq)
+        best, prv = [1] * n, [-1] * n
+        for i in range(n):
+            for j in range(i):
+                if seq[j] < seq[i] and best[j] + 1 > best[i]:
+                    best[i], prv[i] = best[j] + 1, j
+        i = max(range(n), key=lambda k: best[k])
+        keep = set()
+        while i >= 0:
+            keep.add(i)
+            i = prv[i]
+        eff, last, extra = {}, None, 0
+        for i, a in enumerate(seq):
+            if i in keep:
+                eff[a], last, extra = a, a, 0
+            else:
+                extra += 1
+                if last is None:
+                    nxt = next((seq[k] for k in range(i, n) if k in keep), a)
+                    eff[a] = nxt - 1000 + extra
+                else:
+                    eff[a] = last + extra
+                    if eff[a] >= next((seq[k] for k in range(i, n) if k in keep), 10 ** 12):
+                        eff[a] = a
+        for a, e in eff.items():
+            if e != a:
+                out[a] = e
+    return out
+
+
 def parse_flgnets(E, groups, heads):
     """calls: lista di dict(owner, callee, inst, args{pin: operando})"""
     calls, items, alts_ = [], [], []
+    ordn = net_order(E)
     for m in FLG_RE.finditer(E):
         x = _noxmlns(m.group(0))
         try:
@@ -2947,6 +3025,7 @@ def parse_flgnets(E, groups, heads):
             continue
         pos = m.start()
         owner = doc_owner(E, pos, heads)
+        pos = ordn.get(pos, pos)
         parts = root.find('Parts')
         wires = root.find('Wires')
         if parts is None:
@@ -3425,6 +3504,7 @@ def is_runtime_db(root):
 
 def parse_scl(E, groups, heads):
     calls = []
+    ordn = net_order(E)
     for m in SCL_RE.finditer(E):
         x = _noxmlns(m.group(0))
         try:
@@ -3433,6 +3513,7 @@ def parse_scl(E, groups, heads):
             continue
         pos = m.start()
         owner = doc_owner(E, pos, heads)
+        pos = ordn.get(pos, pos)
         if owner:
             NETWORKS.setdefault(owner, set()).add(pos)
         syms = {}
