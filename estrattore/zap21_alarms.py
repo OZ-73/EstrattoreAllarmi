@@ -450,8 +450,12 @@ def parse_textlists(E):
                 suspect = nums[0]       # valore dell'intestazione subito prima (da usare solo se manca nell'elenco)
         # di norma l'intestazione "Range N" segue subito il blocco testi della sua voce
         mn_m = suspect if suspect is not None else mn      # intervallo letto male: vale il numero dell'intestazione
+        # l'intestazione che precede subito la voce (stesso numero) e' la sua: la successiva puo' essere
+        # di un altro elenco con lo stesso valore (es. voce 21 di due elenchi consecutivi)
+        if j >= 0 and k.start() - hdrs[j][0] < 130 and re.match(rb'-?%d(?!\d)' % mn_m, hdrs[j][2].strip()):
+            lid = hdrs[j][1]
         i_ = bisect.bisect_left(hs, q)
-        if i_ < len(hdrs) and hdrs[i_][0] - q < 300 and re.match(rb'-?%d(?!\d)' % mn_m, hdrs[i_][2].strip()):
+        if lid is None and i_ < len(hdrs) and hdrs[i_][0] - q < 300 and re.match(rb'-?%d(?!\d)' % mn_m, hdrs[i_][2].strip()):
             lid = hdrs[i_][1]
         while lid is None and j >= 0 and k.start() - hdrs[j][0] < 5000:
             if re.match(rb'-?%d(?!\d)' % mn_m, hdrs[j][2].strip()):
