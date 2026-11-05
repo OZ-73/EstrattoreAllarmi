@@ -99,18 +99,6 @@ def istanza_blocco(a):
     return '\\'.join(parts[:-1]) or (a.get('db') or '')
 
 
-_OPPOSTI = [{'on', 'off'}, {'mancante', 'presente'}, {'assente', 'presente'}]
-
-
-def _parole_opposte(x, y):
-    """True se i due testi differiscono per una coppia di parole opposte (allarmi complementari:
-    stato dello stesso oggetto/ingresso => stesso riferimento e' corretto: On/Off, Mancante/Presente).
-    Avanti/Indietro, Alto/Basso, Massimo/Minimo, Aperto/Chiuso indicano sensori diversi: restano segnalati
-    (per i livelli l'utente conferma che il riferimento al blocco astine e' voluto)"""
-    d = {w.lower().strip('.,:;') for w in set(x.split()) ^ set(y.split())}
-    return any(d == c for c in _OPPOSTI)
-
-
 def _chiave_rif(r):
     m = re.match(r'([A-Za-z]+)(\d+)(.*)', r)
     return (m.group(1), int(m.group(2)), m.group(3)) if m else (r, 0, '')
@@ -419,14 +407,16 @@ class Risultato(object):
             for a in lst:
                 for t in all_texts(a):
                     for r in riferimenti(t):
-                        uso.setdefault(r, {}).setdefault(descrizione_senza_rif(t), a)
+                        uso.setdefault(r, {}).setdefault(descrizione_senza_rif(t), []).append(a)
             for r, descr in uso.items():
                 ds = list(descr)
+                # le varianti On/Off o Mancante/Presente appartengono allo stesso Program_Alarm: contano
+                # solo coppie di descrizioni che vengono da Program_Alarm distinti
                 coppie = [(x, y) for i, x in enumerate(ds) for y in ds[i + 1:]
                           if len(set(x.split()) ^ set(y.split())) == 2
-                          and not _parole_opposte(x, y)]
+                          and any(ax is not ay for ax in descr[x] for ay in descr[y])]
                 for x, y in coppie[:1]:
-                    a = descr[x]
+                    a = descr[x][0]
                     res.setdefault(id(a), []).append(('rif_incrociato', 1, 'Riferimento %s usato sia per "%s" sia per "%s"'
                                                       % (r, x, y)))
         # errori di battitura: parola rara molto simile a una frequente nello stesso progetto e lingua
