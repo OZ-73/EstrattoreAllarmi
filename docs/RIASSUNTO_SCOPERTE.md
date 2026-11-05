@@ -1,4 +1,4 @@
-# Estrattore Allarmi Siemens — riassunto delle scoperte (stato al 04/11/2026)
+# Estrattore Allarmi Siemens — riassunto delle scoperte (stato al 05/11/2026)
 
 Documento unico che riassume e sostituisce come punto di partenza i file `zap21_scoperte_allarmi.md`, `zap21_scoperte_allarmi_seguito.md` (sez. 11-33) e `zap21_scoperte_allarmi_seguito_34.md` (sez. 34-36). Quei file restano come dettaglio storico; qui c'è quello che serve per riprendere il lavoro.
 
@@ -80,12 +80,18 @@ Chiave = fine del nome istanza dell'allarme; `richiede` (tutti gli ingressi coll
 - **regole.yaml del progetto**: se creato da una scelta di assegnazione conteneva `blocchi: []`; accodare una voce lo rendeva illeggibile. Ora la lista vuota in linea viene riscritta a blocco.
 - **Modo di lavorare con Oscar**: la regressione su tutti i progetti la fa lui sul suo computer (piu' veloce); io provo su un solo progetto. Nel dubbio su come procedere si chiede prima di iniziare.
 
+- **RegTemp: varianti di LNrAllarmeK legate ai pin** (05/11): regola di Oscar: nelle regole aziendali si indicano gli ingressi che attivano l'allarme (nel codice anche `Pres_K*` lo disattiva, ma non si segue tutta la logica). Le cinque voci `AL_K*` del RegTemp hanno `varianti: {3: {0: [V_x], 1: [K_x], 2: [K_x]}}` (SD_3 = LNrAllarmeK; 0 Salvamotore = V, 1/2 Feedback = K). SLB: 686 e 695 solo "Intervento Salvamotore Riscaldamento Ausiliario" (K non collegato); 662 (Reg[1], nessuno dei due) resta escluso.
+- **Migrazione dei predefiniti v12**: `aggiorna_aziendale` saltava i nomi gia' presenti in un'altra voce; il `regole_aziendali.yaml` di Oscar (gia' v11) aveva RegTemp*/Inverter*/Scrubber*/Coperchi*/CtrlK* solo nell'elenco generico, senza tabelle ne' `segnaposto_valori`. Ora le voci con campi propri (`allarmi`, `segnaposto_valori`, ...) vengono inserite prima della voce generica anche se il nome e' gia' presente (vale la prima per ogni campo). Il controllo "compare in piu' voci" ora segnala solo voci con gli stessi campi.
+- Chi ha un `regole.yaml` di progetto con una voce `RegTemp*` propria deve aggiungere a mano le `varianti` (le voci esistenti non si sovrascrivono).
+
 ## 7. Risultati di riferimento
 Ga1900 ~1620 allarmi richiamati; SLB2500 247; Comipont 52; OMB2600 111 (tutti risolti, 0 fuori elenco). Il 04/11 il confronto prima/dopo di Dove+Coperchi non ha cambiato altri campi su nessun progetto.
 
 ## 8. Aperto
 - Verifica dello Scrubber su un progetto dove sia richiamato (negli esempi è bypassato).
-- Reg[1]/StazioneCS.
+- Reg[1]/StazioneCS (avviso "chiamata Reg[1] attribuita a StazioneCS").
+- Alarm 1055 Scrubber All[1] (vedi sopra); Confronto SLB: gli allarmi 686/695 comparivano come "aggiunti" rispetto a un'estrazione di una versione precedente; ora hanno solo la variante Salvamotore.
+- Da fare da Oscar: regressione sugli altri progetti dopo PR 45-47 (in particolare CtrlK, che riprende le tabelle `AL_V/AL_KOff/AL_KOn` nel suo regole_aziendali.yaml migrato).
 - Hack residuo `statiche_false_nomi` per `Simboli.Pres_*`, `MSG.AL_K*`, `MSG.AL_V*`, `MSG.AL_ErroreSondaAux` (TON_RitCtrl già tolto).
 - Numero di rete mostrato = ordine di visualizzazione (oggi non mostrato; l'ordine reale e' ora usato solo nel flusso dati).
 - OMB: dopo l'ordine reale dei segmenti gli allarmi 532/533/546/547 hanno testi ON e OFF invertiti: corretto (sono allarmi opposti, verificato da Oscar).
