@@ -231,7 +231,7 @@ def _scrivi_nuovo(path, dati, intestazione=INTESTAZIONE, versione=False):
                        default_flow_style=None, width=110)
 
 
-VERSIONE_PREDEFINITI = 11        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
+VERSIONE_PREDEFINITI = 12        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
 
 
 def _nomi(b):
@@ -257,7 +257,11 @@ def aggiorna_aziendale(path):
                 for k, v in dflt.items():
                     uguali[0].setdefault(k, v)
                 continue
-            gia = set().union(*[_nomi(b) for b in voci]) if voci else set()
+            # le voci con tabelle/regole proprie (allarmi, ...) si aggiungono anche se il nome compare gia' in una voce
+            # generica (es. RegTemp* nell'elenco dei blocchi campo): vale la prima voce che definisce il campo
+            sost = set(dflt) - {'nome', 'ruolo', 'nota', 'chi', 'data'}
+            cons = [b for b in voci if not sost or sost & set(b)]
+            gia = set().union(*[_nomi(b) for b in cons]) if cons else set()
             nuovi = [n for n in dflt['nome'] if n.lower() not in gia]      # (un nome gia' presente non va ripetuto)
             if not nuovi:
                 continue
