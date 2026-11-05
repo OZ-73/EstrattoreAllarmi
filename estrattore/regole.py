@@ -378,8 +378,15 @@ def aggiungi(path, nome, ruolo, nota='', origine='risposta a una domanda'):
     with open(path, encoding='utf-8') as f:
         testo = f.read()
     d = yaml.safe_load(testo) or {}
+    if re.search(r'(?m)^blocchi:\s*\[\s*\]\s*(#.*)?$', testo):
+        testo = re.sub(r'(?m)^blocchi:\s*\[\s*\]\s*(#.*)?$', 'blocchi:', testo)     # lista vuota in linea -> a blocco
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write(testo)
     chiavi = [m.group(1) for m in re.finditer(r'(?m)^([A-Za-z_]+):', testo)]
-    if chiavi and chiavi[-1] == 'blocchi' and isinstance(d.get('blocchi'), list):
+    # si accoda solo se "blocchi:" e' scritta a blocco (non "blocchi: []"): dopo una lista vuota in linea una voce
+    # accodata renderebbe il file illeggibile
+    if (chiavi and chiavi[-1] == 'blocchi' and isinstance(d.get('blocchi'), list)
+            and re.search(r'(?m)^blocchi:\s*(#.*)?$', testo)):
         pezzo = yaml.safe_dump([voce], allow_unicode=True, sort_keys=False, default_flow_style=None, width=110)
         with open(path, 'a', encoding='utf-8') as f:
             if not testo.endswith('\n'):
