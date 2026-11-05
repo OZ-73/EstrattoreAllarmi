@@ -942,6 +942,22 @@ def resolve_operand(op, chain, assigns=None, notes=None):
                                          % (name, ', '.join(sorted(t_ for _, t_ in uniq)), pk_[0]['text']))
                         op = pk_[0]
                         continue
+            seq_ = rule_field(fb, 'assegnazioni_sequenziali')
+            ap_ = CURRENT.get('alarm_pos')
+            if seq_ and ap_ is not None:
+                import fnmatch
+                pq_ = [seq_] if isinstance(seq_, str) else list(seq_)
+                if any(fnmatch.fnmatchcase(name.lower(), str(p_).lower()) for p_ in pq_):
+                    # variabile riassegnata in tempi diversi per scopi diversi: per l'allarme vale l'ultima
+                    # assegnazione che lo precede nell'ordine reale delle reti (non e' un uso ambiguo)
+                    prec_ = [s_ for s_ in srcs if s_.get('pos_asg') is not None and s_['pos_asg'] < ap_]
+                    if prec_:
+                        s_ = max(prec_, key=lambda x_: x_['pos_asg'])
+                        if notes is not None:
+                            notes.append('%s: assegnazioni in sequenza (%s), per questo allarme vale %s (ultima prima dell\'allarme)'
+                                         % (name, ', '.join(sorted(t_ for _, t_ in uniq)), s_['text']))
+                        op = s_
+                        continue
             if len(uniq) == 1:
                 if notes is not None:
                     notes.append('%s assegnata nel codice di %s (MOVE %s)' % (name, fb, srcs[0]['text']))
@@ -1771,7 +1787,7 @@ def extract(path):
         elif c['callee'] == 'MOVE':
             out_op = c['args']['out']
             if out_op['kind'] == 'local':
-                assigns.setdefault((c['owner'], out_op['text']), []).append(c['args']['in'])
+                assigns.setdefault((c['owner'], out_op['text']), []).append(dict(c['args']['in'], pos_asg=c.get('pos')))
         elif c['inst_kind'] == 'MultInstAccess':
             multi[(c['owner'], c['inst'])] = c
             multi_all.append(c)
@@ -1946,6 +1962,7 @@ def extract(path):
         CURRENT['cpu'] = cpu_names.get(r.get('cpu_obj'))
         CURRENT['liste_inc'] = set()
         CURRENT['ambigui'] = []
+        CURRENT['alarm_pos'] = None
         CURRENT['memo'] = {}
         call_db = by_db_cpu.get((r.get('cpu_obj'), db)) or by_db.get(db)
         fb = call_db['callee'] if call_db is not None else fb_of_db.get(db)
@@ -2133,6 +2150,7 @@ def extract(path):
             if cands and len(sigs) == 1:
                 an = cands[0]
                 warn.append('rete Program_Alarm %s attribuita a %s (blocco della rete incerto)' % (parts[-1], an['owner']))
+                CURRENT['alarm_pos'] = an.get('pos')
                 walk_failed = any('non trovata in' in w_ and w_.startswith('chiamata') for w_ in warn)
                 if an['owner'] and chain and chain[-1][0] != an['owner'] and (walk_failed or cur is None):
                     # il blocco che contiene l'allarme e' quello della rete: livello aggiunto alla catena

@@ -15,7 +15,7 @@ import yaml
 NOME_AZIENDALE = 'regole_aziendali.yaml'
 RUOLI = ('attuatore', 'gestione', 'generico')
 CAMPI_BLOCCO = {'nome', 'ruolo', 'dati_config_escludono', 'richiede_uno_di', 'statiche_iniziali_false', 'statiche_false_nomi', 'allarmi',
-                'default_ingressi', 'segnaposto_valori', 'variabili_pilota', 'nota', 'chi', 'data', 'origine'}
+                'default_ingressi', 'segnaposto_valori', 'variabili_pilota', 'assegnazioni_sequenziali', 'nota', 'chi', 'data', 'origine'}
 GENERALI = {
     'false_su_segnale': ('promemoria', 'ignora'),
     'false_su_EN': ('blocco_bypassato', 'ignora'),
@@ -73,6 +73,9 @@ INTESTAZIONE = """\
 # "variabili_pilota" (campo di un blocco): lista di nomi (con * ?) di variabili che, quando una variabile del blocco
 # e' assegnata in piu' punti, vincono sulle altre. Esempio: variabili_pilota: ['PRI.*'] -> se una delle assegnazioni
 # e' PRI.NrIstanza, vale quella. Se piu' alternative corrispondono, l'ambiguita' resta (avviso "uso ambiguo").
+# "assegnazioni_sequenziali" (campo di un blocco): lista di nomi (con * ?) di variabili che il blocco riassegna in tempi
+# diversi per scopi diversi (es. PosEV: LTipo_PA prima per XPos1, poi per XPos2). Non e' un uso ambiguo: per ogni
+# allarme vale l'ultima assegnazione che lo precede nell'ordine reale delle reti.
 # "scelte_assegnazioni": per le variabili di un blocco assegnate in piu' punti (il testo dipende da quale vale):
 #   - {blocco: Inverter*, variabile: LNrIstanza, sorgente: NrIstanza}
 # Si crea dalla scheda Domande ("Usi ambigui"). Senza scelta il testo resta un segnaposto con un avviso.
@@ -84,7 +87,8 @@ PREDEFINITE = dict(
         dict(nome=['PosEV*'], ruolo='attuatore',
              allarmi={'AL_Contemp': dict(richiede=['XPos1', 'XPos2']),
                       'AL_CtrlMov': dict(uno_di=['XPos1', 'XPos2'])},
-             nota='sensori di posizione: contano i pin XPos1/XPos2 collegati (non i bit di Config)'),
+             assegnazioni_sequenziali=['LTipo_PA'],
+             nota='sensori di posizione: contano i pin XPos1/XPos2 collegati (non i bit di Config); LTipo_PA e\' riassegnata in sequenza (Pos1 poi Pos2): non e\' un uso ambiguo'),
         dict(nome=['CtrlK*'], ruolo='attuatore', richiede_uno_di=['V', 'K'],
              allarmi={'AL_V': dict(richiede=['V']), 'AL_KOff': dict(richiede=['K']), 'AL_KOn': dict(richiede=['K'])},
              nota='V = controllo del salvamotore, K = controllo del teleruttore: AL_V e AL_KOff/AL_KOn solo se collegati; W_Spento dipende da PowerON e condizioni di marcia, quindi resta sempre attivo'),
