@@ -99,14 +99,14 @@ def istanza_blocco(a):
     return '\\'.join(parts[:-1]) or (a.get('db') or '')
 
 
-_OPPOSTI = [{'on', 'off'}, {'mancante', 'presente'}, {'aperto', 'chiuso'}, {'apertura', 'chiusura'},
-            {'massimo', 'minimo'}, {'max', 'min'}, {'alto', 'basso'}, {'abilitato', 'disabilitato'}]
+_OPPOSTI = [{'on', 'off'}, {'mancante', 'presente'}, {'assente', 'presente'}]
 
 
 def _parole_opposte(x, y):
     """True se i due testi differiscono per una coppia di parole opposte (allarmi complementari:
-    stesso ingresso => stesso riferimento e' corretto; es. Mancante/Presente, Livello Massimo/Minimo
-    di un blocco astine, il cui riferimento punta al blocco intero)"""
+    stato dello stesso oggetto/ingresso => stesso riferimento e' corretto: On/Off, Mancante/Presente).
+    Avanti/Indietro, Alto/Basso, Massimo/Minimo, Aperto/Chiuso indicano sensori diversi: restano segnalati
+    (per i livelli l'utente conferma che il riferimento al blocco astine e' voluto)"""
     d = {w.lower().strip('.,:;') for w in set(x.split()) ^ set(y.split())}
     return any(d == c for c in _OPPOSTI)
 
