@@ -67,6 +67,10 @@ Chiave = fine del nome istanza dell'allarme; `richiede` (tutti gli ingressi coll
 - **Versioni diverse del blocco**: il confronto usa i nomi degli allarmi per CPU (non il numero di reti: una CPU puo' avere piu' copie dello stesso blocco in software unit diverse). Restano avvisi da verificare su CtrlK (PLC_Main ha piu' allarmi) e AccInverterTEL1 (le reti di altri blocchi risultano attribuite al blocco nella copia dello Scrubber).
 - Aperto in Alm2200: PLC_Scrubber `Allarmi_BOOL` All[1] (allarme 1055): la copia nello Scrubber ha poche chiamate riconosciute, il numero allarme ricade sull'indice dell'istanza (1) che non e' nell'elenco.
 
+- **Colonna Dove** (05/11): l'unita' software si legge dal record ProgramUnit saltando l'autore (`OZ`), che compare nel record prima del nome (es. `c01_Carro01`, `00_Base`); prima l'autore entrava nei percorsi e duplicava le istanze.
+- **Controllo `rif_incrociato`** (Stesso riferimento su posizioni diverse): segnala solo Program_Alarm distinti con ingressi diversi che producono lo stesso riferimento. Le varianti On/Off o Mancante/Presente sono dello stesso allarme (un solo Program_Alarm, testo codificato dal blocco); piu' allarmi sullo stesso ingresso sono un errore strutturale del blocco, non segnalato qui. Limite: l'ingresso confrontato e' l'insieme degli ingressi collegati del blocco, non il segnale esatto che attiva l'allarme.
+- Allarmi 604-617 di Alm2200 con testi CL/CV uguali: `NrIstanza` non collegato nelle due chiamate MC_Analog (valore 0 -> "Carro: CL"): errore del progetto.
+
 ## 7. Risultati di riferimento
 Ga1900 ~1620 allarmi richiamati; SLB2500 247; Comipont 52; OMB2600 111 (tutti risolti, 0 fuori elenco). Il 04/11 il confronto prima/dopo di Dove+Coperchi non ha cambiato altri campi su nessun progetto.
 
