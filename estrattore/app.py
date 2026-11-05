@@ -71,7 +71,8 @@ class Tabella(ttk.Frame):
         self.columnconfigure(0, weight=1)
         self.ordini = ordini or {}
         self.righe, self.extra = [], []
-        self.attivo = None          # (colonna, indice del modo)
+        self.prim = None            # (colonna, indice del modo): chiave principale (colonne con modi propri)
+        self.sec = None             # (colonna, indice del modo): chiave secondaria
         self._tip, self._tip_key, self._tip_job = None, None, None
         self.tv.bind('<Motion>', self._muovi, add='+')
         self.tv.bind('<Leave>', lambda e: self._nascondi(), add='+')
@@ -132,24 +133,36 @@ class Tabella(ttk.Frame):
         for i, r in enumerate(self.righe):
             self.tv.insert('', 'end', iid=str(i), values=[('' if v is None else v) for v in r],
                            tags=(tags[i],) if tags and tags[i] else ())
-        if self.attivo:
+        if self.prim or self.sec:
             self._applica()
 
     def ordina(self, col):
-        if self.attivo and self.attivo[0] == col:
-            self.attivo = (col, (self.attivo[1] + 1) % len(self.modi(col)))
+        """Le colonne con modi propri (es. Classe) sono la chiave principale: il ciclo dei clic e' A-Z, Z-A, ... e
+        infine 'nessuno'. Le altre colonne ordinano dentro il gruppo scelto (chiave secondaria)."""
+        if col in self.ordini:
+            n = len(self.modi(col)) + 1                       # +1: nessun ordine principale
+            m = (self.prim[1] + 1) % n if self.prim and self.prim[0] == col else 0
+            self.prim = (col, m) if m < n - 1 else None
         else:
-            self.attivo = (col, 0)
+            self.sec = ((col, (self.sec[1] + 1) % len(self.modi(col)))
+                        if self.sec and self.sec[0] == col else (col, 0))
         self._applica()
 
     def _applica(self):
-        col, m = self.attivo
-        etichetta, chiave, inv = self.modi(col)[m]
-        ordine = sorted(range(len(self.righe)), key=lambda i: chiave(self.righe[i], self.extra[i]), reverse=inv)
+        chiavi = [k for k in (self.sec, self.prim) if k]      # prima la secondaria: l'ordinamento e' stabile
+        ordine = list(range(len(self.righe)))
+        for col, m in chiavi:
+            etichetta, chiave, inv = self.modi(col)[m]
+            ordine.sort(key=lambda i: chiave(self.righe[i], self.extra[i]), reverse=inv)
         for pos, i in enumerate(ordine):
             self.tv.move(str(i), '', pos)
         for c in self.colonne:
-            self.tv.heading(c, text=c if c != col else '%s  %s' % (c, etichetta))
+            t = c
+            if self.prim and self.prim[0] == c:
+                t = '%s  1\u00b0 %s' % (c, self.modi(c)[self.prim[1]][0]) if self.sec else '%s  %s' % (c, self.modi(c)[self.prim[1]][0])
+            elif self.sec and self.sec[0] == c:
+                t = '%s  %s%s' % (c, '2\u00b0 ' if self.prim else '', self.modi(c)[self.sec[1]][0])
+            self.tv.heading(c, text=t)
 
 
 class App(tk.Tk):
