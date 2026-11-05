@@ -915,6 +915,15 @@ def resolve_operand(op, chain, assigns=None, notes=None):
                 continue
         if srcs:
             uniq = {(s['kind'], s['text']) for s in srcs}
+            if len(uniq) > 1:
+                sc_ = scelta_assegnazione(fb, name)
+                pick_ = [s_ for s_ in srcs if s_['text'] == sc_] if sc_ else []
+                if pick_:
+                    if notes is not None:
+                        notes.append('%s: tra le assegnazioni (%s) vale %s (regola scelta)'
+                                     % (name, ', '.join(sorted(t_ for _, t_ in uniq)), sc_))
+                    op = pick_[0]
+                    continue
             if len(uniq) == 1:
                 if notes is not None:
                     notes.append('%s assegnata nel codice di %s (MOVE %s)' % (name, fb, srcs[0]['text']))
@@ -924,6 +933,7 @@ def resolve_operand(op, chain, assigns=None, notes=None):
             for s_ in srcs:
                 if (s_['kind'], s_['text']) not in {(a_['kind'], a_['text']) for a_ in alts}:
                     alts.append(s_)
+            CURRENT.setdefault('ambigui', []).append((fb, name, sorted(t for _, t in uniq)))
             return dict(kind='alts', alts=alts, text='%s (assegnata in piu\' punti: %s)'
                         % (name, ', '.join(sorted(t for _, t in uniq))))
         if SCL_ASSIGNS.get((fb, name)) or SCL_ASSIGNS.get((fb, op['text'])):
@@ -1153,6 +1163,20 @@ def set_rules(rules):
     g = dict(DEFAULT_RULES['generali'])
     g.update(rules.get('generali') or {})
     RULES['generali'] = g
+    RULES['scelte'] = list(rules.get('scelte') or [])
+
+
+def scelta_assegnazione(fb, name):
+    """sorgente scelta dall'utente (regola 'scelte_assegnazioni') per una variabile del blocco assegnata in piu' punti"""
+    import fnmatch
+    nm = (fb or '').split('.')[-1].strip().lower()
+    for sc in RULES.get('scelte') or []:
+        if sc.get('variabile') == name and fnmatch.fnmatchcase(nm, str(sc.get('blocco', '')).lower()):
+            return sc.get('sorgente')
+    return None
+
+
+AMBIGUI = {}        # (blocco, variabile) -> uso ambiguo: variabile assegnata in piu' punti che finisce nel testo
 
 
 def rule_for(fb):
@@ -1681,6 +1705,7 @@ def lang_name(lc):
 
 def extract(path):
     QUESTIONS.clear()
+    AMBIGUI.clear()
     COSTANTI.clear()
     DOVE_OWNER.clear()
     _TREE.clear()
@@ -1890,6 +1915,7 @@ def extract(path):
         CURRENT['index'] = _ix[-1] if _ix else None
         CURRENT['cpu'] = cpu_names.get(r.get('cpu_obj'))
         CURRENT['liste_inc'] = set()
+        CURRENT['ambigui'] = []
         CURRENT['memo'] = {}
         call_db = by_db_cpu.get((r.get('cpu_obj'), db)) or by_db.get(db)
         fb = call_db['callee'] if call_db is not None else fb_of_db.get(db)
@@ -2428,6 +2454,16 @@ def extract(path):
             warn.append('testo non tradotto in: %s' % ', '.join(missing))
         for q_ in sorted(CURRENT.get('liste_inc') or ()):
             warn.append(q_)
+        _alltxt = ' '.join(v_ or '' for v_ in by_lang.values()) + ' ' + (text or '')
+        for fb_a, nm_a, alt_a in CURRENT.get('ambigui') or ():
+            if "%s (assegnata in piu' punti" % nm_a in _alltxt:
+                k_a = ((fb_a or '').split('.')[-1].strip(), nm_a)
+                q_a = AMBIGUI.setdefault(k_a, dict(blocco=k_a[0], variabile=nm_a, alternative=alt_a, allarmi=[]))
+                q_a['allarmi'].append(dict(cpu=CURRENT.get('cpu'), istanza=r.get('name'), numero=r.get('number')))
+                m_a = "uso ambiguo: %s assegnata in piu' punti (%s) nel blocco %s: scegli quale vale (scheda Domande)" % (
+                    nm_a, ', '.join(alt_a), k_a[0])
+                if m_a not in warn:
+                    warn.append(m_a)
         # avvisi gia' verificati dall'utente (file --verificati): restano visibili ma marcati, e solo se identici
         vkey = '%s|%s|%s' % (cpu_names.get(r.get('cpu_obj')), db, r['name'])
         verified = [w_ for w_ in warn if w_ in VERIFIED.get(vkey, {})]
@@ -2446,7 +2482,8 @@ def extract(path):
             config_posizioni=_config_posizioni(chain, site)))
     out.sort(key=lambda x: (x['cpu'] or '', x['number'] is None, x['number']))
     domande = sorted(QUESTIONS.values(), key=lambda q: q['blocco'].lower())
-    return dict(domande=domande, perimetro='allarmi di programma; esclusi allarmi di sistema, degli oggetti tecnologici e automatici S7-GRAPH',
+    scelte = sorted(AMBIGUI.values(), key=lambda q: (q['blocco'].lower(), q['variabile']))
+    return dict(domande=domande, scelte=scelte, perimetro='allarmi di programma; esclusi allarmi di sistema, degli oggetti tecnologici e automatici S7-GRAPH',
                 cpus=[cpu_names[c] for c in cpu_ids],
                 excluded_technology_object_alarms=len(excluded_to),
                 excluded_graph_alarms=len(excluded_graph),

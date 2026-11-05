@@ -70,6 +70,9 @@ INTESTAZIONE = """\
 #   false_su_segnale: promemoria (segnale collegato a FALSE -> allarme non generato) | ignora
 #   false_su_EN:      blocco_bypassato (FALSE sull'abilitazione della chiamata) | ignora
 #   blocchi_sconosciuti: chiedi (domanda nella scheda Domande, intanto generico) | generico
+# "scelte_assegnazioni": per le variabili di un blocco assegnate in piu' punti (il testo dipende da quale vale):
+#   - {blocco: Inverter*, variabile: LNrIstanza, sorgente: NrIstanza}
+# Si crea dalla scheda Domande ("Usi ambigui"). Senza scelta il testo resta un segnaposto con un avviso.
 """
 
 PREDEFINITE = dict(
@@ -333,13 +336,20 @@ def carica(path):
             if n.lower() in visti:
                 errori.append('%s: "%s" compare in piu\' voci (vale la prima)' % (nome_f, n))
             visti[n.lower()] = True
-    return dict(blocchi=blocchi, generali=generali), errori
+    scelte = []
+    for i, c in enumerate(d.get('scelte_assegnazioni') or [], 1):
+        if isinstance(c, dict) and c.get('blocco') and c.get('variabile') and c.get('sorgente'):
+            scelte.append(dict(blocco=str(c['blocco']), variabile=str(c['variabile']), sorgente=str(c['sorgente'])))
+        else:
+            errori.append('%s: voce %d di "scelte_assegnazioni" incompleta (servono blocco, variabile, sorgente)' % (nome_f, i))
+    return dict(blocchi=blocchi, generali=generali, scelte=scelte), errori
 
 
 def unisci(progetto, azienda):
     g = dict(azienda.get('generali') or {})
     g.update(progetto.get('generali') or {})
-    return dict(blocchi=list(progetto.get('blocchi') or []) + list(azienda.get('blocchi') or []), generali=g)
+    return dict(blocchi=list(progetto.get('blocchi') or []) + list(azienda.get('blocchi') or []), generali=g,
+                scelte=list(progetto.get('scelte') or []) + list(azienda.get('scelte') or []))
 
 
 def regola_per(regole, blocco):
@@ -374,6 +384,39 @@ def aggiungi(path, nome, ruolo, nota='', origine='risposta a una domanda'):
             f.write(pezzo)
     else:
         d.setdefault('blocchi', []).append(voce)
+        with open(path, 'w', encoding='utf-8') as f:
+            yaml.safe_dump(d, f, allow_unicode=True, sort_keys=False, default_flow_style=None, width=110)
+
+
+def aggiungi_scelta(path, blocco, variabile, sorgente):
+    """registra quale assegnazione vale per una variabile assegnata in piu' punti (voce di "scelte_assegnazioni")"""
+    voce = dict(blocco=blocco, variabile=variabile, sorgente=sorgente,
+                chi=getpass.getuser(), data=datetime.date.today().isoformat())
+    if not os.path.exists(path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'w', encoding='utf-8') as f:
+            f.write('# Regole di questo progetto: valgono prima di quelle aziendali (%s).\n'
+                    '# Stesso formato del file aziendale.\n\n' % NOME_AZIENDALE)
+            yaml.safe_dump(dict(generali={}, blocchi=[]), f, allow_unicode=True, sort_keys=False)
+            f.write('\n')
+            yaml.safe_dump(dict(scelte_assegnazioni=[voce]), f, allow_unicode=True, sort_keys=False,
+                           default_flow_style=None, width=110)
+        return
+    with open(path, encoding='utf-8') as f:
+        testo = f.read()
+    d = yaml.safe_load(testo) or {}
+    esist = d.get('scelte_assegnazioni') if isinstance(d.get('scelte_assegnazioni'), list) else []
+    esist = [c for c in esist if not (isinstance(c, dict) and c.get('blocco') == blocco and c.get('variabile') == variabile)]
+    chiavi = [m.group(1) for m in re.finditer(r'(?m)^([A-Za-z_]+):', testo)]
+    if 'scelte_assegnazioni' not in chiavi:
+        with open(path, 'a', encoding='utf-8') as f:
+            if not testo.endswith('\n'):
+                f.write('\n')
+            f.write('\n')
+            yaml.safe_dump(dict(scelte_assegnazioni=[voce]), f, allow_unicode=True, sort_keys=False,
+                           default_flow_style=None, width=110)
+    else:
+        d['scelte_assegnazioni'] = esist + [voce]
         with open(path, 'w', encoding='utf-8') as f:
             yaml.safe_dump(d, f, allow_unicode=True, sort_keys=False, default_flow_style=None, width=110)
 
