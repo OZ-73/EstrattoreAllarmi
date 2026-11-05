@@ -40,6 +40,8 @@ CATEGORIES = [
      lambda w: w.startswith('elenco di testi incoerente')),
     ('stringa_vuota', 'Campo stringa non collegato: resta vuoto nel testo', 2,
      lambda w: w.startswith('campo stringa SD_')),
+    ('uso_ambiguo', "Variabile assegnata in piu' punti: il testo dipende da quale vale (scheda Domande)", 1,
+     lambda w: w.startswith('uso ambiguo')),
     ('versioni_blocco', 'Versioni diverse dello stesso blocco in CPU o software unit diverse', 2,
      lambda w: w.startswith('versioni diverse del blocco')),
     ('non_collegato', 'Parametro non collegato o valore non determinato', 1, None),

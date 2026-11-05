@@ -34,7 +34,7 @@ Documento unico che riassume e sostituisce come punto di partenza i file `zap21_
 - Servizi: contapezzi usato se c'è un set di `.Inc`; cronometri/contaore se c'è `.Start`.
 
 ## 5. Tabelle per blocco (`DEFAULT_RULES['blocchi']`, campo `allarmi`)
-Chiave = fine del nome istanza dell'allarme; `richiede` (tutti gli ingressi collegati), `uno_di` (almeno uno), `varianti` (per valore di una variabile: quali ingressi). I predefiniti in `regole.py` rispecchiano il motore; `VERSIONE_PREDEFINITI` (ora 10) fa aggiornare in automatico il file aziendale.
+Chiave = fine del nome istanza dell'allarme; `richiede` (tutti gli ingressi collegati), `uno_di` (almeno uno), `varianti` (per valore di una variabile: quali ingressi). I predefiniti in `regole.py` rispecchiano il motore; `VERSIONE_PREDEFINITI` (ora 11) fa aggiornare in automatico il file aziendale.
 - **PosEV**: posizioni dai collegamenti XPos1/XPos2; controllo che la `Config` non discordi dai collegamenti.
 - **CtrlK**: AL_V richiede V, AL_KOn/KOff richiedono K, uno dei due almeno; W_Spento sempre attivo (PowerON).
 - **Regolatori**: presenza di riscaldamento/ausiliario/raffreddamento dalle uscite; allarmi K solo con il feedback collegato; `W_NoCondRaff` solo con feedback. I testi K usano `LNrAllarmeK` (= 1: "Feedback Mancante …"); l'accorgimento `TON_RitCtrl*` è stato **tolto** il 04/11 (i K funzionano come PosEV: l'allarme esiste solo se l'ingresso è collegato).
@@ -60,6 +60,8 @@ Chiave = fine del nome istanza dell'allarme; `richiede` (tutti gli ingressi coll
 
 - **Copie del blocco per CPU/software unit** (05/11): lo stesso blocco puo' avere versioni diverse; il controllo `versioni_blocco` lo segnala negli allarmi interessati (confronto dei Program_Alarm per copia). Le istruzioni di un blocco sono pero' ancora unite per nome del blocco, non separate per copia.
 - **Nome istanza ambiguo nelle reti Program_Alarm**: una rete puo' combaciare con piu' tabelle di identificatori (copie con nomi diversi: `AccInvTel1_PA_*`, `Inverter_PA_*`...). Si tiene la lettura scelta e si registrano le alternative, usate solo per nomi che nessuna rete letta normalmente possiede. Risolve gli inverter di Alm2200 (Rulliera 1-3, Scrubber 1-2). Aperto: InvSTZ[4]/[5] hanno `LNrIstanza` assegnata in piu' punti (NrIstanza, PRI.NrIstanza): serve la regola di priorita'.
+
+- **Usi ambigui** (05/11): una variabile del blocco assegnata in piu' punti (es. `LNrIstanza` da `NrIstanza` e da `PRI.NrIstanza`) che finisce nel testo genera l'avviso `uso ambiguo` (categoria nei Controlli) e una riga nella scheda Domande ("Usi ambigui"), dove si sceglie quale assegnazione vale (regola `scelte_assegnazioni`, per progetto o per tutti). Regola generale per blocco: `variabili_pilota: ['PRI.*']` = se tra le alternative una sola corrisponde, vince. `PRI.NrIstanza` non assegnata nel blocco e' scritta altrove nel progetto: il testo mostra il nome completo come segnaposto. Oscar prevede di eliminare `PRI.NrIstanza`; resta un progetto che la usa.
 
 ## 7. Risultati di riferimento
 Ga1900 ~1620 allarmi richiamati; SLB2500 247; Comipont 52; OMB2600 111 (tutti risolti, 0 fuori elenco). Il 04/11 il confronto prima/dopo di Dove+Coperchi non ha cambiato altri campi su nessun progetto.

@@ -279,6 +279,22 @@ class App(tk.Tk):
         self.dom_nota = tk.StringVar()
         ttk.Entry(bar, textvariable=self.dom_nota, width=40).pack(side='left', padx=4)
         ttk.Button(bar, text='Rispondi', command=self.rispondi).pack(side='left', padx=6)
+        ttk.Label(f, text="Usi ambigui: variabili assegnate in piu' punti del blocco che finiscono nel testo di un allarme. "
+                          "Scegli quale assegnazione vale: la scelta diventa una regola.",
+                  foreground='#555').pack(anchor='w', pady=(10, 4))
+        self.t_amb = Tabella(f, ('Blocco', 'Variabile', 'Assegnata in', 'Allarmi', 'Esempi'), (160, 130, 340, 60, 480), height=6)
+        self.t_amb.pack(fill='both', expand=True)
+        self.t_amb.tv.bind('<<TreeviewSelect>>', lambda e: self._amb_sel())
+        bar2 = ttk.Frame(f)
+        bar2.pack(fill='x', pady=(4, 0))
+        ttk.Label(bar2, text='Vale:').pack(side='left')
+        self.amb_scelta = tk.StringVar()
+        self.cb_amb = ttk.Combobox(bar2, textvariable=self.amb_scelta, state='readonly', width=36, values=[])
+        self.cb_amb.pack(side='left', padx=4)
+        self.amb_dove = tk.StringVar(value='progetto')
+        ttk.Radiobutton(bar2, text='per tutti i progetti', variable=self.amb_dove, value='azienda').pack(side='left', padx=(10, 0))
+        ttk.Radiobutton(bar2, text='solo per questo progetto', variable=self.amb_dove, value='progetto').pack(side='left')
+        ttk.Button(bar2, text='Scegli', command=self.scegli_assegnazione).pack(side='left', padx=6)
         self.nb.add(f, text='Domande')
         self.tab_dom = f
 
@@ -589,7 +605,38 @@ class App(tk.Tk):
                             ', '.join('%s %s' % (x.get('numero'), (x.get('istanza') or '').split('\\')[-1])
                                       for x in q['allarmi'][:4]))
                            for q in self.domande])
-        self.nb.tab(self.tab_dom, text='Domande (%d)' % len(self.domande) if self.domande else 'Domande')
+        self.ambigui = list(self.ris.data.get('scelte') or [])
+        self.t_amb.riempi([(q['blocco'], q['variabile'], '; '.join(q['alternative']), len(q['allarmi']),
+                            ', '.join('%s %s' % (x.get('numero'), (x.get('istanza') or '').split('\\')[-1])
+                                      for x in q['allarmi'][:3]))
+                           for q in self.ambigui])
+        n_ = len(self.domande) + len(self.ambigui)
+        self.nb.tab(self.tab_dom, text='Domande (%d)' % n_ if n_ else 'Domande')
+
+    def _amb_sel(self):
+        sel = self.t_amb.tv.selection()
+        if sel:
+            q = self.ambigui[int(sel[0])]
+            self.cb_amb['values'] = q['alternative']
+            self.amb_scelta.set(q['alternative'][0])
+
+    def scegli_assegnazione(self):
+        sel = self.t_amb.tv.selection()
+        if not sel or not self.amb_scelta.get():
+            messagebox.showinfo(TITOLO, 'Seleziona una riga e l\'assegnazione che vale.')
+            return
+        path = self.file_regole[0] if self.amb_dove.get() == 'azienda' else self.file_regole[1]
+        try:
+            for iid in sel:
+                q = self.ambigui[int(iid)]
+                regole.aggiungi_scelta(path, q['blocco'], q['variabile'], self.amb_scelta.get())
+        except OSError as e:
+            messagebox.showerror(TITOLO, 'Non riesco a scrivere il file delle regole:\n%s' % e)
+            return
+        self.regole_unite, self.file_regole, self.errori_regole = carica_regole(self.zap)
+        self._mostra_regole()
+        if messagebox.askyesno(TITOLO, 'Regola salvata in %s.\nRileggo il progetto per applicarla?' % path):
+            self.riestrai()
 
     def rispondi(self):
         sel = self.t_dom.tv.selection()
