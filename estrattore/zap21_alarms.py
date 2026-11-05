@@ -449,11 +449,12 @@ def parse_textlists(E):
             if len(nums) == 1:
                 suspect = nums[0]       # valore dell'intestazione subito prima (da usare solo se manca nell'elenco)
         # di norma l'intestazione "Range N" segue subito il blocco testi della sua voce
+        mn_m = suspect if suspect is not None else mn      # intervallo letto male: vale il numero dell'intestazione
         i_ = bisect.bisect_left(hs, q)
-        if i_ < len(hdrs) and hdrs[i_][0] - q < 300 and re.match(rb'-?%d(?!\d)' % mn, hdrs[i_][2].strip()):
+        if i_ < len(hdrs) and hdrs[i_][0] - q < 300 and re.match(rb'-?%d(?!\d)' % mn_m, hdrs[i_][2].strip()):
             lid = hdrs[i_][1]
         while lid is None and j >= 0 and k.start() - hdrs[j][0] < 5000:
-            if re.match(rb'-?%d(?!\d)' % mn, hdrs[j][2].strip()):
+            if re.match(rb'-?%d(?!\d)' % mn_m, hdrs[j][2].strip()):
                 lid = hdrs[j][1]
                 break
             j -= 1
@@ -1831,12 +1832,14 @@ def extract(path):
             if len(cs_) < 2 or str(ow_).startswith('blocco#'):
                 continue
             ks_ = list(cs_)
-            ref_ = [cs_[ks_[0]].get('poss', {})[p_] for p_ in sorted(cs_[ks_[0]].get('poss', {}))]
+            # copie diverse = allarmi che una copia ha e l'altra no (il numero di reti non conta: una CPU puo' avere
+            # piu' copie dello stesso blocco in software unit diverse); un nome ambiguo vale se una delle letture combacia
+            noms_ = {k_: set().union(*cs_[k_].get('poss', {}).values()) if cs_[k_].get('poss') else set() for k_ in ks_}
             diverse_ = False
-            for k2_ in ks_[1:]:
-                oth_ = [cs_[k2_].get('poss', {})[p_] for p_ in sorted(cs_[k2_].get('poss', {}))]
-                if len(oth_) != len(ref_) or any(not (x_ & y_) for x_, y_ in zip(ref_, oth_)):
-                    diverse_ = True
+            for k1_ in ks_:
+                for k2_ in ks_:
+                    if k1_ != k2_ and any(not (p_ & noms_[k2_]) for p_ in cs_[k1_].get('poss', {}).values()):
+                        diverse_ = True
             if diverse_:
                 COPIE_DIVERSE[ow_] = {k_: sorted(v_['pa']) for k_, v_ in cs_.items()}
     except Exception:
