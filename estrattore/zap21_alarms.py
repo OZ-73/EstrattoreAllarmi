@@ -616,11 +616,19 @@ def db_image(name):
         img = None
         E, d = DB_CTX.get('E'), DB_CTX.get('raw')
         if E is not None and d is not None:
-            m = re.search(rb'\x01\x01\x03DB(?:.{30,80}?)?' + re.escape(bytes([len(nm) + 1]) + nm.encode()), E, re.S)     # V20/Software Unit: intestazione tra 'DB' e il nome
-            if m:
+            # V20/Software Unit: intestazione tra 'DB' e il nome. Lo stesso nome puo' avere piu' intestazioni (es. DB in
+            # memoria di caricamento nei .zap17): la prima puo' puntare a un oggetto condiviso senza dati (immagine
+            # vuota), quindi vale la prima che ha un'immagine non vuota
+            for m in re.finditer(rb'\x01\x01\x03DB(?:.{30,80}?)?' + re.escape(bytes([len(nm) + 1]) + nm.encode()), E, re.S):
                 r = re.search(rb'\x4e\x20..\x11\x10\x22\x00(....)\x00{4}', E[m.start():m.start() + 4000], re.S)
-                if r:
-                    img = _payload(d, U32.unpack(r.group(1))[0])
+                if not r:
+                    continue
+                p_ = _payload(d, U32.unpack(r.group(1))[0])
+                if img is None:
+                    img = p_
+                if p_:
+                    img = p_
+                    break
         DB_IMAGES[nm] = img
         if img is not None:
             return nm, img
@@ -3398,6 +3406,7 @@ GETINST = set()         # blocchi che usano GetInstanceName/GetSymbolName
 DB_DBNAMES = set()      # nomi dei DB del progetto
 SCL_ASSIGNS_BY_TARGET = {}
 CONTROL_SI = ('If', 'Case', 'For', 'While', 'Rep', 'Elsif', 'Else')
+CONTROL_SI_LOW = tuple(k.lower() for k in CONTROL_SI)     # nei .zap17 i nomi sono maiuscoli (IF, IFE, IFEI, STFOR...)
 
 
 def collect_scl_assigns(rs, owner):
@@ -3413,7 +3422,7 @@ def collect_scl_assigns(rs, owner):
         target = _scl_expr(exprs[0]).replace('"', '').replace('#', '')
         cond, a = False, parent.get(st)
         while a is not None:
-            if a.tag == 'Statement' and any(k in (a.get('SI') or '') for k in CONTROL_SI):
+            if a.tag == 'Statement' and any(k in (a.get('SI') or '').lower() for k in CONTROL_SI_LOW):
                 cond = True
                 break
             if a.tag in ('IfSt', 'CaseSt', 'ForSt', 'WhileSt', 'RepSt', 'Then', 'Else', 'Elsif'):
