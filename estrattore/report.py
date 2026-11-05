@@ -99,6 +99,11 @@ def istanza_blocco(a):
     return '\\'.join(parts[:-1]) or (a.get('db') or '')
 
 
+def _firma_ingressi(a):
+    """insieme dei simboli degli ingressi del blocco collegati per questo allarme"""
+    return frozenset((i.get('ingresso'), i.get('simbolo')) for i in (a.get('ingressi') or []))
+
+
 def _chiave_rif(r):
     m = re.match(r'([A-Za-z]+)(\d+)(.*)', r)
     return (m.group(1), int(m.group(2)), m.group(3)) if m else (r, 0, '')
@@ -410,11 +415,13 @@ class Risultato(object):
                         uso.setdefault(r, {}).setdefault(descrizione_senza_rif(t), []).append(a)
             for r, descr in uso.items():
                 ds = list(descr)
-                # le varianti On/Off o Mancante/Presente appartengono allo stesso Program_Alarm: contano
-                # solo coppie di descrizioni che vengono da Program_Alarm distinti
+                # contano solo coppie di descrizioni di Program_Alarm distinti collegati a ingressi diversi:
+                # le varianti On/Off dello stesso allarme non contano, e due allarmi sullo stesso ingresso
+                # (es. soglie Max/Min dello stesso livello) sono un altro problema (struttura del blocco)
                 coppie = [(x, y) for i, x in enumerate(ds) for y in ds[i + 1:]
                           if len(set(x.split()) ^ set(y.split())) == 2
-                          and any(ax is not ay for ax in descr[x] for ay in descr[y])]
+                          and any(ax is not ay and _firma_ingressi(ax) != _firma_ingressi(ay)
+                                  for ax in descr[x] for ay in descr[y])]
                 for x, y in coppie[:1]:
                     a = descr[x][0]
                     res.setdefault(id(a), []).append(('rif_incrociato', 1, 'Riferimento %s usato sia per "%s" sia per "%s"'
