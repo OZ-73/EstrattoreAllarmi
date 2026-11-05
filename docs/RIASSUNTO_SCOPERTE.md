@@ -63,6 +63,10 @@ Chiave = fine del nome istanza dell'allarme; `richiede` (tutti gli ingressi coll
 
 - **Usi ambigui** (05/11): una variabile del blocco assegnata in piu' punti (es. `LNrIstanza` da `NrIstanza` e da `PRI.NrIstanza`) che finisce nel testo genera l'avviso `uso ambiguo` (categoria nei Controlli) e una riga nella scheda Domande ("Usi ambigui"), dove si sceglie quale assegnazione vale (regola `scelte_assegnazioni`, per progetto o per tutti). Regola generale per blocco: `variabili_pilota: ['PRI.*']` = se tra le alternative una sola corrisponde, vince. `PRI.NrIstanza` non assegnata nel blocco e' scritta altrove nel progetto: il testo mostra il nome completo come segnaposto. Oscar prevede di eliminare `PRI.NrIstanza`; resta un progetto che la usa.
 
+- **Elenchi di testi** (05/11): (1) una voce con intervallo letto male (byte allineati sul valore precedente, es. voce 16 di `SU_Allarmi_BOOL`) veniva scartata: ora si usa il numero dell'intestazione `Range N` subito prima. (2) Elenchi con lo stesso nome esistono in piu' CPU con contenuto diverso (`Allarmi_BOOL`: 20 voci in PLC_Main, 24 nell'altra copia): i testi li citano per ID, quindi vale l'elenco del proprio blocco; `textlist_names` (nome -> ID) tiene pero' un solo ID per nome e serve solo come ripiego per ID vecchi.
+- **Versioni diverse del blocco**: il confronto usa i nomi degli allarmi per CPU (non il numero di reti: una CPU puo' avere piu' copie dello stesso blocco in software unit diverse). Restano avvisi da verificare su CtrlK (PLC_Main ha piu' allarmi) e AccInverterTEL1 (le reti di altri blocchi risultano attribuite al blocco nella copia dello Scrubber).
+- Aperto in Alm2200: PLC_Scrubber `Allarmi_BOOL` All[1] (allarme 1055): la copia nello Scrubber ha poche chiamate riconosciute, il numero allarme ricade sull'indice dell'istanza (1) che non e' nell'elenco.
+
 ## 7. Risultati di riferimento
 Ga1900 ~1620 allarmi richiamati; SLB2500 247; Comipont 52; OMB2600 111 (tutti risolti, 0 fuori elenco). Il 04/11 il confronto prima/dopo di Dove+Coperchi non ha cambiato altri campi su nessun progetto.
 
