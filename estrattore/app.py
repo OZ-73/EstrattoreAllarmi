@@ -174,6 +174,8 @@ class App(tk.Tk):
         self.ris = None
         self.precedente = None
         self.confronto = None
+        self.estrazione_corrente = None   # file salvato per l'estrazione appena fatta
+        self.base_scelta = None           # (zap, percorso) scelto a mano; None = penultima estrazione (automatico)
         self.zap = None
         self.verificati = {}
         self.ctr = []
@@ -335,6 +337,18 @@ class App(tk.Tk):
                                  (80, 90, 55, 240, 420, 420))
         self.tab_tr, self.tab_ng, self.tab_ris, self.tab_cf = (self.t_tr.master, self.t_ng.master,
                                                                self.t_ris.master, self.t_cf.master)
+        bar = ttk.Frame(self.tab_cf)
+        bar.pack(side='top', fill='x', pady=(0, 4), before=self.t_cf)
+        ttk.Label(bar, text='Confronta con:').pack(side='left')
+        self.base_var = tk.StringVar()
+        self.cb_base = ttk.Combobox(bar, textvariable=self.base_var, state='readonly', width=60)
+        self.cb_base.pack(side='left', padx=4)
+        self.cb_base.bind('<<ComboboxSelected>>', lambda e: self._cambia_base())
+        self.btn_rif = ttk.Button(bar, text='Salva come riferimento…', command=self.salva_come_riferimento,
+                                  state='disabled')
+        self.btn_rif.pack(side='left', padx=4)
+        self.btn_ver = ttk.Button(bar, text='Gestisci versioni…', command=self.gestisci_versioni, state='disabled')
+        self.btn_ver.pack(side='left')
 
         bot = ttk.Frame(self, padding=(8, 4))
         bot.pack(fill='x')
@@ -427,15 +441,16 @@ class App(tk.Tk):
         self.verificati = report.carica_verificati(report.percorso_verificati(self.zap))
         self.confronto = None
         try:
-            prec = report.estrazione_precedente(self.zap)
-            if prec:
-                import json
-                with open(prec, encoding='utf-8') as fh:
-                    self.confronto = report.confronta(report.Risultato(json.load(fh)), self.ris)
-            report.salva_estrazione(self.zap, dato)
+            self.estrazione_corrente = report.salva_estrazione(self.zap, dato)
         except Exception:
+            self.estrazione_corrente = None
             traceback.print_exc()
+        if self.base_scelta and self.base_scelta[0] != self.zap:
+            self.base_scelta = None
+        self._calcola_confronto()
         self._aggiorna_tutto()
+        self.btn_ver.config(state='normal')
+        self.btn_rif.config(state='normal' if self.estrazione_corrente else 'disabled')
         self.btn_xls.config(state='normal')
         self.stato.config(text='Fatto in %d s: %d allarmi documentati, %d non generati, %d riserve.' % (
             time.time() - self.t0, len(self.ris.documentati), len(self.ris.non_generati), len(self.ris.riserve)))
@@ -471,6 +486,75 @@ class App(tk.Tk):
         self.t_ng.riempi(righe)
         self.t_ris.riempi([(a.get('cpu'), a.get('number'), a.get('instance'), report.all_texts(a)[0])
                            for a in sorted(r.riserve, key=key)])
+        self._riempi_confronto()
+        self.nb.tab(self.tab_ng, text='Non generati (%d)' % len(r.non_generati))
+        self.nb.tab(self.tab_ris, text='Riserve (%d)' % len(r.riserve))
+        self.mostra_domande()
+        self.mostra_componenti()
+
+    # ------------------------------------------------------------------------------------------ confronto
+    def _base_percorso(self):
+        """File con cui confrontare: quello scelto a mano (se esiste ancora) oppure la penultima estrazione."""
+        if self.base_scelta and self.base_scelta[0] == self.zap and os.path.isfile(self.base_scelta[1]):
+            return self.base_scelta[1]
+        self.base_scelta = None
+        return report.estrazione_precedente(self.zap, self.estrazione_corrente)
+
+    def _calcola_confronto(self):
+        self.confronto = None
+        try:
+            base = self._base_percorso()
+            if base and self.ris:
+                import json
+                with open(base, encoding='utf-8') as fh:
+                    self.confronto = report.confronta(report.Risultato(json.load(fh)), self.ris)
+                self.confronto['base'] = self._descrivi_base(base)
+        except Exception:
+            traceback.print_exc()
+        self._aggiorna_selettore()
+
+    def _descrivi_base(self, percorso):
+        for r in report.elenco_riferimenti(self.zap):
+            if r['percorso'] == percorso:
+                return 'riferimento «%s» (%s)' % (r['nome'], r['data'])
+        if self.base_scelta is None:
+            return 'penultima estrazione (%s)' % report._data_da_nome(os.path.basename(percorso))
+        return 'estrazione del %s' % report._data_da_nome(os.path.basename(percorso))
+
+    def _opzioni_base(self):
+        """[(etichetta, percorso o None)]: penultima (automatico), riferimenti, altre estrazioni."""
+        prec = report.estrazione_precedente(self.zap, self.estrazione_corrente)
+        ops = [('Penultima estrazione (automatico)' + (' · %s' % report._data_da_nome(os.path.basename(prec)) if prec
+                                                       else ' · nessuna'), None)]
+        for r in report.elenco_riferimenti(self.zap):
+            ops.append(('\u2605 %s · %s' % (r['nome'], r['data']), r['percorso']))
+        for e in report.elenco_estrazioni(self.zap):
+            if e['percorso'] not in (self.estrazione_corrente, prec):
+                ops.append(('Estrazione del %s' % e['data'], e['percorso']))
+        return ops
+
+    def _aggiorna_selettore(self):
+        if not self.zap:
+            return
+        self._ops_base = self._opzioni_base()
+        self.cb_base.config(values=[o[0] for o in self._ops_base])
+        sel = 0
+        if self.base_scelta:
+            for i, (_, p) in enumerate(self._ops_base):
+                if p == self.base_scelta[1]:
+                    sel = i
+        self.cb_base.current(sel)
+
+    def _cambia_base(self):
+        i = self.cb_base.current()
+        if i < 0:
+            return
+        p = self._ops_base[i][1]
+        self.base_scelta = (self.zap, p) if p else None
+        self._calcola_confronto()
+        self._riempi_confronto()
+
+    def _riempi_confronto(self):
         righe = []
         if self.confronto:
             c = self.confronto
@@ -481,12 +565,119 @@ class App(tk.Tk):
             righe += [('cambiato', n.get('cpu'), n.get('number'), n.get('instance'), ' / '.join(report.all_texts(o)),
                        ' / '.join(report.all_texts(n))) for o, n in c['cambiati']]
         self.t_cf.riempi(righe)
-        n = len(righe)
-        self.nb.tab(self.tab_cf, text='Confronto (%d)' % n if self.confronto else 'Confronto')
-        self.nb.tab(self.tab_ng, text='Non generati (%d)' % len(r.non_generati))
-        self.nb.tab(self.tab_ris, text='Riserve (%d)' % len(r.riserve))
-        self.mostra_domande()
-        self.mostra_componenti()
+        self.nb.tab(self.tab_cf, text='Confronto (%d)' % len(righe) if self.confronto else 'Confronto')
+
+    def _chiedi_riferimento(self, sorgente):
+        """Finestra per dare nome e nota a un riferimento; salva la copia di `sorgente`."""
+        w = tk.Toplevel(self)
+        w.title('Salva come riferimento')
+        w.transient(self)
+        w.resizable(False, False)
+        fr = ttk.Frame(w, padding=10)
+        fr.pack(fill='both', expand=True)
+        ttk.Label(fr, text='Nome (es. Collaudo FAT):').grid(row=0, column=0, sticky='w')
+        nome = tk.StringVar()
+        e1 = ttk.Entry(fr, textvariable=nome, width=50)
+        e1.grid(row=1, column=0, pady=(0, 6))
+        ttk.Label(fr, text='Nota (facoltativa):').grid(row=2, column=0, sticky='w')
+        nota = tk.StringVar()
+        ttk.Entry(fr, textvariable=nota, width=50).grid(row=3, column=0, pady=(0, 8))
+        ok = []
+
+        def conferma():
+            if not nome.get().strip():
+                messagebox.showinfo(TITOLO, 'Dai un nome al riferimento.', parent=w)
+                return
+            ok.append(1)
+            w.destroy()
+        bt = ttk.Frame(fr)
+        bt.grid(row=4, column=0, sticky='e')
+        ttk.Button(bt, text='Salva', command=conferma).pack(side='left', padx=4)
+        ttk.Button(bt, text='Annulla', command=w.destroy).pack(side='left')
+        e1.focus_set()
+        w.bind('<Return>', lambda e: conferma())
+        w.grab_set()
+        self.wait_window(w)
+        if not ok:
+            return None
+        try:
+            return report.salva_riferimento(self.zap, sorgente, nome.get(), nota.get())
+        except Exception as ex:
+            messagebox.showerror(TITOLO, 'Non è stato possibile salvare il riferimento.\n\n%s' % ex)
+            return None
+
+    def salva_come_riferimento(self):
+        if self.estrazione_corrente and self._chiedi_riferimento(self.estrazione_corrente):
+            self._aggiorna_selettore()
+
+    def gestisci_versioni(self):
+        """Elenco di riferimenti ed estrazioni salvate del progetto: eliminare o promuovere a riferimento."""
+        w = tk.Toplevel(self)
+        w.title('Versioni del progetto')
+        w.geometry('820x420')
+        w.transient(self)
+        ttk.Label(w, text='Riferimenti (★) ed estrazioni salvate di questo progetto. Il confronto automatico usa la '
+                          'penultima estrazione; i riferimenti restano finché non li elimini.',
+                  wraplength=780, padding=8).pack(fill='x')
+        fr = ttk.Frame(w, padding=(8, 0))
+        fr.pack(fill='both', expand=True)
+        tv = ttk.Treeview(fr, columns=('Tipo', 'Nome / data', 'Nota', 'Dimensione'), show='headings',
+                          selectmode='extended')
+        for c, wd in (('Tipo', 90), ('Nome / data', 300), ('Nota', 300), ('Dimensione', 80)):
+            tv.heading(c, text=c)
+            tv.column(c, width=wd, anchor='w')
+        ys = ttk.Scrollbar(fr, orient='vertical', command=tv.yview)
+        tv.configure(yscrollcommand=ys.set)
+        tv.pack(side='left', fill='both', expand=True)
+        ys.pack(side='left', fill='y')
+        voci = {}
+
+        def riempi():
+            tv.delete(*tv.get_children())
+            voci.clear()
+            for r in report.elenco_riferimenti(self.zap):
+                iid = tv.insert('', 'end', values=('\u2605 Riferimento', '%s · %s' % (r['nome'], r['data']), r['nota'],
+                                                   '%.1f MB' % (r['dimensione'] / 1048576.0)))
+                voci[iid] = ('rif', r['percorso'])
+            for e in report.elenco_estrazioni(self.zap):
+                corr = e['percorso'] == self.estrazione_corrente
+                iid = tv.insert('', 'end', values=('Estrazione', e['data'] + (' (corrente)' if corr else ''), '',
+                                                   '%.1f MB' % (e['dimensione'] / 1048576.0)))
+                voci[iid] = ('est', e['percorso'])
+
+        def selezionate():
+            return [voci[i] for i in tv.selection() if i in voci]
+
+        def elimina():
+            sel = selezionate()
+            if not sel:
+                return
+            sel2 = [v for v in sel if v[1] != self.estrazione_corrente]
+            if len(sel2) < len(sel):
+                messagebox.showinfo(TITOLO, 'L\'estrazione corrente non si può eliminare (serve per il confronto).',
+                                    parent=w)
+            if not sel2 or not messagebox.askyesno(
+                    TITOLO, 'Eliminare %d versione/i? L\'operazione non si può annullare.' % len(sel2), parent=w):
+                return
+            report.elimina_versioni(self.zap, [v[1] for v in sel2])
+            riempi()
+            self._calcola_confronto()
+            self._riempi_confronto()
+
+        def promuovi():
+            sel = [v for v in selezionate() if v[0] == 'est']
+            if len(sel) != 1:
+                messagebox.showinfo(TITOLO, 'Seleziona una sola estrazione da segnare come riferimento.', parent=w)
+                return
+            if self._chiedi_riferimento(sel[0][1]):
+                riempi()
+                self._aggiorna_selettore()
+        bt = ttk.Frame(w, padding=8)
+        bt.pack(fill='x')
+        ttk.Button(bt, text='Segna come riferimento…', command=promuovi).pack(side='left')
+        ttk.Button(bt, text='Elimina selezionate', command=elimina).pack(side='left', padx=6)
+        ttk.Button(bt, text='Chiudi', command=w.destroy).pack(side='right')
+        riempi()
 
     def lingue(self):
         return [l for l, v in self.lingue_var.items() if v.get()]

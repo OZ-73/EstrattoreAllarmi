@@ -4,6 +4,7 @@ import datetime
 import json
 import os
 import re
+import shutil
 
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
@@ -502,6 +503,94 @@ def estrazione_precedente(zap_path, attuale=None):
     return os.path.join(d, files[-1]) if files else None
 
 
+def _data_da_nome(nome):
+    """'20261105_165500_xxx.zap17.json' -> '05/11/2026 16:55'"""
+    m = re.match(r'(\d{4})(\d{2})(\d{2})_(\d{2})(\d{2})', nome)
+    return '%s/%s/%s %s:%s' % (m.group(3), m.group(2), m.group(1), m.group(4), m.group(5)) if m else nome
+
+
+def elenco_estrazioni(zap_path):
+    """Estrazioni automatiche salvate, dalla piu' recente: [dict(percorso, data, dimensione)]"""
+    d = percorso_storico(zap_path)
+    if not os.path.isdir(d):
+        return []
+    res = []
+    for f in sorted((f for f in os.listdir(d) if f.endswith('.json')), reverse=True):
+        p = os.path.join(d, f)
+        res.append(dict(percorso=p, data=_data_da_nome(f), dimensione=os.path.getsize(p)))
+    return res
+
+
+# riferimenti: copie con nome delle estrazioni, tenute finche' non si eliminano (cartella 'riferimenti' del progetto)
+def percorso_riferimenti(zap_path):
+    return os.path.join(regole.cartella_progetto(zap_path), 'riferimenti')
+
+
+def _indice_rif(zap_path):
+    p = os.path.join(percorso_riferimenti(zap_path), 'indice.json')
+    if os.path.exists(p):
+        try:
+            with open(p, encoding='utf-8') as f:
+                return json.load(f)
+        except (OSError, ValueError):
+            pass
+    return []
+
+
+def _salva_indice_rif(zap_path, lst):
+    d = percorso_riferimenti(zap_path)
+    os.makedirs(d, exist_ok=True)
+    with open(os.path.join(d, 'indice.json'), 'w', encoding='utf-8') as f:
+        json.dump(lst, f, ensure_ascii=False, indent=1)
+
+
+def elenco_riferimenti(zap_path):
+    """[dict(percorso, nome, nota, data, dimensione)] dal piu' recente; ignora voci il cui file non esiste piu'"""
+    d = percorso_riferimenti(zap_path)
+    res = []
+    for e in _indice_rif(zap_path):
+        p = os.path.join(d, e.get('file', ''))
+        if os.path.isfile(p):
+            res.append(dict(percorso=p, nome=e.get('nome') or '', nota=e.get('nota') or '', data=e.get('data') or '',
+                            dimensione=os.path.getsize(p)))
+    return sorted(res, key=lambda r: os.path.basename(r['percorso']), reverse=True)
+
+
+def salva_riferimento(zap_path, sorgente, nome, nota=''):
+    """Copia l'estrazione `sorgente` tra i riferimenti con un nome. Restituisce il percorso della copia."""
+    nome = (nome or '').strip() or 'Riferimento'
+    d = percorso_riferimenti(zap_path)
+    os.makedirs(d, exist_ok=True)
+    sicuro = re.sub(r'[^\w\-. ]+', '_', nome).strip(' .')[:40] or 'rif'
+    file = datetime.datetime.now().strftime('%Y%m%d_%H%M%S') + '_' + sicuro + '.json'
+    dest = os.path.join(d, file)
+    shutil.copyfile(sorgente, dest)
+    lst = _indice_rif(zap_path)
+    lst.append(dict(file=file, nome=nome, nota=(nota or '').strip(),
+                    data=datetime.datetime.now().strftime('%d/%m/%Y %H:%M'),
+                    origine=_data_da_nome(os.path.basename(sorgente))))
+    _salva_indice_rif(zap_path, lst)
+    return dest
+
+
+def elimina_versioni(zap_path, percorsi):
+    """Elimina estrazioni e/o riferimenti (file + voce d'indice). Restituisce quanti file sono stati eliminati."""
+    n = 0
+    dr = os.path.abspath(percorso_riferimenti(zap_path))
+    togli = set()
+    for p in percorsi:
+        try:
+            os.remove(p)
+            n += 1
+            if os.path.abspath(os.path.dirname(p)) == dr:
+                togli.add(os.path.basename(p))
+        except OSError:
+            pass
+    if togli:
+        _salva_indice_rif(zap_path, [e for e in _indice_rif(zap_path) if e.get('file') not in togli])
+    return n
+
+
 def confronta(vecchio, nuovo):
     """differenze tra due estrazioni (solo allarmi documentati): nuovi, tolti, testi cambiati"""
     def idx(r):
@@ -517,7 +606,7 @@ def confronta(vecchio, nuovo):
                 cambiati.append((o[k], n[k]))
     key = lambda a: (a.get('cpu') or '', a.get('number') or 0)
     return dict(nuovi=sorted(nuovi, key=key), tolti=sorted(tolti, key=key),
-                cambiati=sorted(cambiati, key=lambda p: key(p[1])))
+                cambiati=sorted(cambiati, key=lambda p: key(p[1])), base='')
 
 
 # ---------------------------------------------------------------------------------------------- Excel
@@ -646,6 +735,6 @@ def esporta_excel(path, ris, lingue, verificati=None, confronto=None, progetto='
         for o, n in confronto['cambiati']:
             rows.append(['cambiato', n.get('cpu'), n.get('number'), n.get('instance'), '\n'.join(all_texts(o)), '\n'.join(all_texts(n))])
         _sheet(wb, 'Confronto', ['Modifica', 'CPU', 'N°', 'Istanza', 'Prima', 'Dopo'], [10, 12, 7, 40, 70, 70], rows,
-               nota='Differenze rispetto all\'estrazione precedente dello stesso progetto.')
+               nota='Differenze rispetto a: %s' % (confronto.get('base') or 'estrazione precedente dello stesso progetto'))
     wb.save(path)
     return path
