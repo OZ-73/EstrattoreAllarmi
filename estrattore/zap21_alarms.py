@@ -2001,6 +2001,13 @@ def extract(path):
         base_lc = proj_base if proj_base in type_txt else next(iter(type_txt), None)
         eff = dict(type_txt)
         eff.update(over)
+        # testo fatto solo di campi (es. '{0}' = elenco di testi): non ha parole da tradurre, le traduzioni stanno
+        # nell'elenco; il modello vale quindi per tutte le lingue (TIA lo salva solo nella lingua di editing)
+        if base_lc in eff and eff[base_lc][0] is not None and not re.search(
+                r'[^\W\d_]', re.sub(r'\{[^{}]*\}', '', eff[base_lc][0])):
+            for lc_ in proj_lcids:
+                if lc_ is not None and lc_ not in eff:
+                    eff[lc_] = eff[base_lc]
         if over:
             warn.append('testo modificato nell\'istanza (override) per: %s'
                         % ', '.join(lang_name(l) for l in over))
