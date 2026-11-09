@@ -50,6 +50,7 @@ Chiave = fine del nome istanza dell'allarme; `richiede` (tutti gli ingressi coll
 ## 6. App e controlli
 - Schede: Allarmi, Controlli, Traduzioni, Componenti, Domande. Filtro "Tipi di avviso" (traduzioni, riferimenti a schema, ingressi scollegati…), tooltip con il testo completo della cella, spunte "verificato", file regole aziendale (accanto all'exe) e di progetto.
 - Colonna "Dove": `[CPU] › unità/cartelle/blocco: istanza › … › blocco chiamato`, senza numero di rete (l'ordine delle reti nel file non coincide sempre con quello di TIA).
+- "Dove" per gli allarmi senza rete del Program_Alarm (09/11; `Servizi_PA_<x>[n]`, array richiamato in un ciclo FOR, blocco richiamato senza parametri collegati): il percorso arriva comunque al blocco che contiene l'istanza (`... Gestione.Main_Generale: Servizi_DB › 00_Base/Servizi/Servizi`), senza numero di rete.
 - Controlli: ingresso senza riferimento, riferimento incrociato, testo duplicato, ingresso non sorvegliato, nome sensore incrociato, collegamento HMI, ortografia (dizionario aziendale), livello pompa, config PosEV.
 
 ## 6b. Alm2200 (05/11) e correzioni generali
