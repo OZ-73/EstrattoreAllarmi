@@ -15,7 +15,7 @@ import yaml
 NOME_AZIENDALE = 'regole_aziendali.yaml'
 RUOLI = ('attuatore', 'gestione', 'generico')
 CAMPI_BLOCCO = {'nome', 'ruolo', 'dati_config_escludono', 'richiede_uno_di', 'statiche_iniziali_false', 'statiche_false_nomi', 'allarmi',
-                'default_ingressi', 'segnaposto_valori', 'variabili_pilota', 'assegnazioni_sequenziali', 'nota', 'chi', 'data', 'origine'}
+                'default_ingressi', 'segnaposto_valori', 'elenca_valori', 'variabili_pilota', 'assegnazioni_sequenziali', 'nota', 'chi', 'data', 'origine'}
 GENERALI = {
     'false_su_segnale': ('promemoria', 'ignora'),
     'false_su_EN': ('blocco_bypassato', 'ignora'),
@@ -50,6 +50,10 @@ INTESTAZIONE = """\
 #   segnaposto_valori: {Nome: Etichetta} -> il nome e' di una variabile del blocco non collegata oppure di un
 #                        elenco di testi (con * come jolly): il valore scelto a runtime (es. codice errore
 #                        dell'inverter) compare nel testo come Etichetta
+#   elenca_valori: [Nome] -> elenchi di testi (o variabili) il cui valore e' deciso a runtime e non si ricava da dati fissi
+#                        (es. codici di errore restituiti dalle funzioni dei carri): invece del segnaposto si elencano
+#                        tutte le voci dell'elenco, una riga (variante) per voce, stesso ID. Si sceglie per ogni caso:
+#                        segnaposto_valori (una sola riga con Err_Code o simile) oppure elenca_valori (tutte le voci)
 #   nota, chi, data: liberi, servono a ricordare perche' esiste la regola
 #
 # Esempio (CtrlK): AL_V esiste solo se V e' collegato; AL_KOff solo se K e' collegato; ogni altro
@@ -122,6 +126,8 @@ PREDEFINITE = dict(
              nota='regolatori di temperatura: i Pres_* (simboli collegati) partono da FALSE'),
         dict(nome=['Inverter*'], ruolo='attuatore', segnaposto_valori={'LErrorCode': 'Err_Code', '*Error Code': 'Err_Code'},
              nota='inverter: il codice errore (elenco di testi) e\' un valore runtime, nel testo compare come Err_Code'),
+        dict(nome=['Carro*', 'Trasf*'], ruolo='attuatore', elenca_valori=['Galv_*_Core_FCErrors', 'Galv_*_Core_OperErrors'],
+             nota='carri e trasferitori: il codice di errore restituito dalle funzioni (elenchi Galv_*_Core_*Errors) e\' deciso a runtime: una riga per ogni voce dell\'elenco (in alternativa segnaposto_valori)'),
         dict(nome=['Coperchi*'], ruolo='attuatore',
              allarmi={'AL_Aperto': dict(uno_di=['XApertura', 'XAperturaB']),
                       'AL_Chiuso': dict(richiede=['XChiusura']),
@@ -235,7 +241,7 @@ def _scrivi_nuovo(path, dati, intestazione=INTESTAZIONE, versione=False):
                        default_flow_style=None, width=110)
 
 
-VERSIONE_PREDEFINITI = 12        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
+VERSIONE_PREDEFINITI = 13        # da aumentare quando cambiano i predefiniti (tabelle degli allarmi, nuovi blocchi)
 
 
 def _nomi(b):

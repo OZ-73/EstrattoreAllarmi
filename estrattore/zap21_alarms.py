@@ -1157,6 +1157,8 @@ DEFAULT_RULES = dict(
              nota='regolatori di temperatura: i Pres_* (simboli collegati) partono da FALSE'),
         dict(nome=['Inverter*'], ruolo='attuatore', segnaposto_valori={'LErrorCode': 'Err_Code', '*Error Code': 'Err_Code'},
              nota='inverter: il codice errore (elenco di testi) e\' un valore runtime, nel testo compare come Err_Code'),
+        dict(nome=['Carro*', 'Trasf*'], ruolo='attuatore', elenca_valori=['Galv_*_Core_FCErrors', 'Galv_*_Core_OperErrors'],
+             nota='carri e trasferitori: il codice di errore restituito dalle funzioni (elenchi Galv_*_Core_*Errors) e\' deciso a runtime: una riga per ogni voce dell\'elenco (in alternativa segnaposto_valori)'),
         dict(nome=['Coperchi*'], ruolo='attuatore',
              allarmi={'AL_Aperto': dict(uno_di=['XApertura', 'XAperturaB']),
                       'AL_Chiuso': dict(richiede=['XChiusura']),
@@ -1463,7 +1465,9 @@ def render_field(info, op, tlists, tl_id, lang=None):
     if k == 'default':
         for nm_, lab_ in (CURRENT.get('segnaposto_valori') or {}).items():
             if str(op.get('text') or '').startswith(nm_):
-                return lab_
+                # l'etichetta (es. Err_Code) sta al posto della voce dell'elenco di testi; il valore numerico dello
+                # stesso dato (es. "Errore Codice x") e' un valore runtime come gli altri
+                return lab_ if dom == 'AlarmTextTextList' else runtime_placeholder(info)
     if (k != 'const' and 'string' in (info.get('format') or '').lower() and not os.environ.get('ZDOTSREF')
             and re.match(r'L?AppStr', str(op.get('text') or ''))):
         # riferimento allo schema non ricavabile: niente '...' (regola di Oscar), campo vuoto
@@ -1708,11 +1712,12 @@ def _sd_alts_without_deadset(an, chain, site, sd_fmt):
     return out
 
 
-def expand_variants(sds, limit=24):
+def expand_variants(sds, limit=None):
     """Combinazioni dei valori alternativi costanti (un Program_Alarm che copre piu' messaggi, es. ON/OFF):
     lista di dizionari sd -> operando costante. Se non ci sono alternative: [sds]."""
     # le alternative calcolate dall'interprete portano la loro condizione: si tengono solo le combinazioni
     # possibili quando l'allarme scatta (condizione SIG), es. Pos1/ON ma non Pos1 con il sensore di Pos2
+    limit = limit or CURRENT.get('limite_varianti') or 24
     combos = [(dict(sds), CURRENT.get('sig', True))]
     for sd, op in sds.items():
         if op.get('kind') == 'alts' and op.get('alts') and all(a['kind'] in ('const', 'runtime') for a in op['alts']):
@@ -1740,6 +1745,36 @@ def expand_variants(sds, limit=24):
             seen.add(k)
             out.append(c)
     return out
+
+
+def _elenca_valori(sds, fields, tlists):
+    """regola elenca_valori: per gli elenchi di testi che non si risolvono con dati fissi (il valore e' deciso a
+    runtime, es. codici di errore restituiti dalle funzioni) il campo diventa l'insieme di tutte le voci dell'elenco:
+    una variante (riga) per ogni voce, stesso ID. Ritorna il numero di voci usate (0 = niente da fare)."""
+    pats = CURRENT.get('elenca_valori') or []
+    if not pats:
+        return 0
+    n_max = 0
+    for info in fields.values():
+        if info.get('domain') != 'AlarmTextTextList':
+            continue
+        op = sds.get(info.get('sd'))
+        if op is None or op.get('kind') == 'const':
+            continue
+        if op.get('kind') == 'alts' and op.get('alts') and all(a.get('kind') == 'const' for a in op['alts']):
+            continue            # valori gia' noti dal codice: si usano quelli
+        tl = str(info.get('textlist') or '')
+        var = str(op.get('text') or '')
+        if not any(fnmatch.fnmatchcase(tl, p_) or fnmatch.fnmatchcase(var.split(' ')[0], p_) for p_ in pats):
+            continue
+        vals = []
+        for lo, hi, txt, tx in sorted(tlists.get(info.get('textlist_id'), []), key=lambda e_: (e_[0], e_[1])):
+            vals.extend(v_ for v_ in range(lo, min(hi, lo + 99) + 1) if v_ not in vals)
+        if vals:
+            sds[info['sd']] = dict(kind='alts', interp=True, text=var,
+                                   alts=[dict(kind='const', text=str(v_), value=v_) for v_ in vals])
+            n_max = max(n_max, len(vals))
+    return n_max
 
 
 def fill_template(tpl, fields, sds, tlists, lang=None):
@@ -2209,6 +2244,8 @@ def extract(path):
         rule_ = rule_for(cur)
         CURRENT['dbval_fallback'] = not rule_field(cur, 'dati_config_escludono')
         CURRENT['segnaposto_valori'] = rule_field(cur, 'segnaposto_valori') or {}
+        CURRENT['elenca_valori'] = rule_field(cur, 'elenca_valori') or []
+        CURRENT['limite_varianti'] = 24
         CURRENT['latch_check'] = is_actuator(cur)
         CURRENT['latch_used'] = False
         # blocco usato come segnaposto: nessuno degli ingressi richiesti collegato (es. CtrlK senza V ne' K)
@@ -2433,6 +2470,13 @@ def extract(path):
             _filtra_varianti_tabella(chain, cur, parts[-1], sds, warn)
         CURRENT['cpu'] = cpu_names.get(r.get('cpu_obj'))
         tpl, fields = eff.get(base_lc, (None, {}))
+        if tpl is not None and CURRENT.get('elenca_valori'):
+            n_el_ = _elenca_valori(sds, fields, tlists)
+            if n_el_:
+                CURRENT['limite_varianti'] = max(24, n_el_)
+                warn.append("elenco di testi con valore deciso a runtime: elencate tutte le voci (regola elenca_valori)")
+                if site and sds_full is not sds:
+                    _elenca_valori(sds_full, fields, tlists)
         text = fill_template(tpl, fields, sds, tlists, base_lc) if tpl is not None else None
         if not (site and sds):
             sds_full = sds
