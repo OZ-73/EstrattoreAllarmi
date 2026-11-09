@@ -50,6 +50,9 @@ def _naturale(v):
         return (1, 0, str(v or '').lower())
 
 
+FILTRI_TESTI = ('Tutti i testi', 'Mancanti o uguali alla lingua base', 'Solo mancanti')
+
+
 class Tabella(ttk.Frame):
     """Treeview con barre di scorrimento. Clic sul titolo di una colonna: passa al modo di ordinamento successivo
     (di base crescente / decrescente; colonne con modi propri, es. Classe: A-Z, Z-A, priorita' alta, bassa)."""
@@ -328,6 +331,33 @@ class App(tk.Tk):
 
         self.t_tr = self._scheda('Traduzioni mancanti', ('Lingua', 'CPU', 'N°', 'Istanza', 'Testo (lingua base)'),
                                  (70, 90, 55, 260, 700))
+        # Testi: controllo delle traduzioni, una lingua alla volta accanto al testo nella lingua base
+        f = ttk.Frame(self.nb, padding=4)
+        flt = ttk.Frame(f)
+        flt.pack(fill='x', pady=(0, 4))
+        ttk.Label(flt, text='Lingua:').pack(side='left')
+        self.txt_lingua = tk.StringVar()
+        self.cb_txt_lingua = ttk.Combobox(flt, textvariable=self.txt_lingua, state='readonly', width=8, values=[])
+        self.cb_txt_lingua.pack(side='left', padx=4)
+        self.cb_txt_lingua.bind('<<ComboboxSelected>>', lambda e: self.mostra_testi())
+        ttk.Label(flt, text='Mostra:').pack(side='left', padx=(12, 0))
+        self.txt_filtro = tk.StringVar(value=FILTRI_TESTI[0])
+        cb = ttk.Combobox(flt, textvariable=self.txt_filtro, state='readonly', width=34, values=FILTRI_TESTI)
+        cb.pack(side='left', padx=4)
+        cb.bind('<<ComboboxSelected>>', lambda e: self.mostra_testi())
+        ttk.Label(flt, text='Cerca:').pack(side='left', padx=(12, 0))
+        self.txt_cerca = tk.StringVar()
+        self.txt_cerca.trace_add('write', lambda *a: self.mostra_testi())
+        ttk.Entry(flt, textvariable=self.txt_cerca, width=30).pack(side='left', padx=4)
+        self.lbl_txt = ttk.Label(flt, text='')
+        self.lbl_txt.pack(side='right')
+        self.t_txt = Tabella(f, ('CPU', 'N°', 'Istanza', 'Testo (lingua base)', 'Traduzione'), (90, 55, 220, 520, 520))
+        self.t_txt.tv.tag_configure('manca', background='#F8CBAD')
+        self.t_txt.tv.tag_configure('uguale', background='#FFE699')
+        self.t_txt.pack(fill='both', expand=True)
+        self.nb.add(f, text='Testi')
+        self.tab_txt = f
+
         f = ttk.Frame(self.nb, padding=4)
         flt = ttk.Frame(f)
         flt.pack(fill='x', pady=(0, 4))
@@ -488,6 +518,11 @@ class App(tk.Tk):
         self.mostra_allarmi()
         self.mostra_controlli()
         self.mostra_traduzioni()
+        base = next((a.get('base_language') for a in r.documentati if a.get('base_language')), None)
+        altre = [l for l in r.languages if l != base]
+        self.cb_txt_lingua.config(values=altre)
+        self.txt_lingua.set(altre[0] if altre else '')
+        self.mostra_testi()
         key = lambda a: (a.get('cpu') or '', a.get('number') or 0)
         righe = []
         for a in sorted(r.non_generati, key=key):
@@ -765,6 +800,37 @@ class App(tk.Tk):
         ttk.Button(bt, text='Tutti', command=lambda: tutti(True)).pack(side='left')
         ttk.Button(bt, text='Nessuno', command=lambda: tutti(False)).pack(side='left', padx=4)
         ttk.Button(bt, text='Applica', command=applica).pack(side='right')
+
+    def mostra_testi(self):
+        """scheda Testi: testo base e traduzione nella lingua scelta (una riga per variante ON/OFF)"""
+        if not self.ris:
+            return
+        lin = self.txt_lingua.get()
+        filtro = self.txt_filtro.get()
+        q = self.txt_cerca.get().strip().lower()
+        righe, tags = [], []
+        for a in sorted(self.ris.documentati, key=lambda a: (a.get('cpu') or '', a.get('number') or 0)):
+            vs = a.get('variants') or [dict(text=a.get('text') or '', texts_by_language=a.get('texts_by_language') or {})]
+            for v in vs:
+                base = v.get('text') or ''
+                tr = (v.get('texts_by_language') or {}).get(lin)
+                if tr is None:
+                    stato, mostra = 'manca', '(mancante)'
+                elif tr.strip() == base.strip() and any(ch.isalpha() for ch in base):
+                    stato, mostra = 'uguale', tr
+                else:
+                    stato, mostra = '', tr
+                if filtro == FILTRI_TESTI[1] and not stato:
+                    continue
+                if filtro == FILTRI_TESTI[2] and stato != 'manca':
+                    continue
+                riga = (a.get('cpu'), a.get('number'), a.get('instance'), base, mostra)
+                if q and q not in ' '.join(str(x) for x in riga).lower():
+                    continue
+                righe.append(riga)
+                tags.append(stato)
+        self.t_txt.riempi(righe, tags=tags)
+        self.lbl_txt.config(text='%d testi' % len(righe))
 
     def mostra_traduzioni(self):
         if not self.ris:
