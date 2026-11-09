@@ -54,6 +54,9 @@ INTESTAZIONE = """\
 #                        (es. codici di errore restituiti dalle funzioni dei carri): invece del segnaposto si elencano
 #                        tutte le voci dell'elenco, una riga (variante) per voce, stesso ID. Si sceglie per ogni caso:
 #                        segnaposto_valori (una sola riga con Err_Code o simile) oppure elenca_valori (tutte le voci)
+#                        Se un elenco compare in entrambi vale elenca_valori. Esempio per avere tutti i codici degli inverter:
+#                          - nome: [Inverter*]
+#                            elenca_valori: ['*Error Code']
 #   nota, chi, data: liberi, servono a ricordare perche' esiste la regola
 #
 # Esempio (CtrlK): AL_V esiste solo se V e' collegato; AL_KOff solo se K e' collegato; ogni altro

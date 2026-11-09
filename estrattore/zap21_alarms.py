@@ -1483,7 +1483,7 @@ def render_field(info, op, tlists, tl_id, lang=None):
     if dom == 'AlarmTextTextList':
         _controlla_lista(info, op)
         for nm_, lab_ in (CURRENT.get('segnaposto_valori') or {}).items():
-            if k != 'const' and fnmatch.fnmatchcase(str(info.get('textlist') or ''), nm_):
+            if k != 'const' and not op.get('elenca') and fnmatch.fnmatchcase(str(info.get('textlist') or ''), nm_):
                 return lab_         # valore scelto a runtime (es. codice errore dell'inverter): segnaposto della regola
         if k == 'const':
             try:
@@ -1771,7 +1771,7 @@ def _elenca_valori(sds, fields, tlists):
         for lo, hi, txt, tx in sorted(tlists.get(info.get('textlist_id'), []), key=lambda e_: (e_[0], e_[1])):
             vals.extend(v_ for v_ in range(lo, min(hi, lo + 99) + 1) if v_ not in vals)
         if vals:
-            sds[info['sd']] = dict(kind='alts', interp=True, text=var,
+            sds[info['sd']] = dict(kind='alts', interp=True, text=var, elenca=True,
                                    alts=[dict(kind='const', text=str(v_), value=v_) for v_ in vals])
             n_max = max(n_max, len(vals))
     return n_max
