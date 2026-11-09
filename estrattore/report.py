@@ -201,6 +201,46 @@ def all_texts(a):
     return [v['text'] for v in vs] if vs else [a.get('text') or '']
 
 
+def diff_testi(vecchi, nuovi):
+    """Sintesi leggibile della differenza tra due elenchi di testi (varianti): solo cio' che e' cambiato.
+    Con piu' varianti: elenca quelle tolte (-) e aggiunte (+) togliendo il prefisso/suffisso comune a tutte;
+    con un solo testo per parte: evidenzia le parole cambiate [prima -> dopo]."""
+    import difflib
+    vecchi, nuovi = list(vecchi), list(nuovi)
+    if len(vecchi) == 1 and len(nuovi) == 1:
+        a, b = vecchi[0].split(), nuovi[0].split()
+        out = []
+        for op, i1, i2, j1, j2 in difflib.SequenceMatcher(None, a, b, autojunk=False).get_opcodes():
+            if op == 'equal':
+                out.append('...' if i2 - i1 > 6 else ' '.join(a[i1:i2]))
+            else:
+                out.append('[%s \u2192 %s]' % (' '.join(a[i1:i2]) or '\u2205', ' '.join(b[j1:j2]) or '\u2205'))
+        return ' '.join(out)
+    so, sn = set(vecchi), set(nuovi)
+    tolti = [t for t in vecchi if t not in sn]
+    aggiunti = [t for t in nuovi if t not in so]
+    uguali = len([t for t in vecchi if t in sn])
+    tutti = [t.split() for t in vecchi + nuovi if t]
+    pre = suf = 0
+    if len(tutti) > 1:
+        m = min(len(t) for t in tutti)
+        while pre < m and all(t[pre] == tutti[0][pre] for t in tutti):
+            pre += 1
+        while suf < m - pre and all(t[-1 - suf] == tutti[0][-1 - suf] for t in tutti):
+            suf += 1
+
+    def core(t):
+        w = t.split()
+        return ' '.join(w[pre:len(w) - suf if suf else len(w)]) or t
+    righe = ['\u2212 ' + core(t) for t in tolti] + ['+ ' + core(t) for t in aggiunti]
+    if (pre or suf) and righe:
+        righe.append('(parte comune: %s%s)' % (' '.join(tutti[0][:pre]) + ' \u2026 ' if pre else '',
+                                             ' '.join(tutti[0][len(tutti[0]) - suf:]) if suf else ''))
+    if uguali:
+        righe.append('(%d varianti invariate)' % uguali)
+    return '\n'.join(righe)
+
+
 # uscite del blocco e relativi ingressi di feedback (salvamotore V, teleruttore K): blocco -> [(uscita, [feedback])]
 USCITE_FEEDBACK = {
     'RegTemp': [('QRiscaldamento', ['V_Riscaldamento', 'K_Riscaldamento']),
@@ -729,12 +769,13 @@ def esporta_excel(path, ris, lingue, verificati=None, confronto=None, progetto='
     if confronto:
         rows = []
         for a in confronto['nuovi']:
-            rows.append(['nuovo', a.get('cpu'), a.get('number'), a.get('instance'), '', '\n'.join(all_texts(a))])
+            rows.append(['nuovo', a.get('cpu'), a.get('number'), a.get('instance'), '', '\n'.join(all_texts(a)), ''])
         for a in confronto['tolti']:
-            rows.append(['tolto', a.get('cpu'), a.get('number'), a.get('instance'), '\n'.join(all_texts(a)), ''])
+            rows.append(['tolto', a.get('cpu'), a.get('number'), a.get('instance'), '\n'.join(all_texts(a)), '', ''])
         for o, n in confronto['cambiati']:
-            rows.append(['cambiato', n.get('cpu'), n.get('number'), n.get('instance'), '\n'.join(all_texts(o)), '\n'.join(all_texts(n))])
-        _sheet(wb, 'Confronto', ['Modifica', 'CPU', 'N°', 'Istanza', 'Prima', 'Dopo'], [10, 12, 7, 40, 70, 70], rows,
+            rows.append(['cambiato', n.get('cpu'), n.get('number'), n.get('instance'), '\n'.join(all_texts(o)), '\n'.join(all_texts(n)),
+                         diff_testi(all_texts(o), all_texts(n))])
+        _sheet(wb, 'Confronto', ['Modifica', 'CPU', 'N°', 'Istanza', 'Prima', 'Dopo', 'Differenza'], [10, 12, 7, 40, 60, 60, 60], rows,
                nota='Differenze rispetto a: %s' % (confronto.get('base') or 'estrazione precedente dello stesso progetto'))
     wb.save(path)
     return path
