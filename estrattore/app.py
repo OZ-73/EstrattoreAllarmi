@@ -346,8 +346,8 @@ class App(tk.Tk):
         self.t_ng = self._scheda('Non generati', ('CPU', 'N°', 'Istanza', 'Testo', 'Esclusione', 'Motivo', 'Dove'),
                                  (90, 55, 240, 440, 130, 330, 420))
         self.t_ris = self._scheda('Riserve', ('CPU', 'N°', 'Istanza', 'Testo'), (90, 55, 300, 750))
-        self.t_cf = self._scheda('Confronto', ('Modifica', 'CPU', 'N°', 'Istanza', 'Prima', 'Dopo'),
-                                 (80, 90, 55, 240, 420, 420))
+        self.t_cf = self._scheda('Confronto', ('Modifica', 'CPU', 'N°', 'Istanza', 'Differenza', 'Prima', 'Dopo'),
+                                 (80, 90, 55, 240, 380, 300, 300))
         self.tab_tr, self.tab_ng, self.tab_ris, self.tab_cf = (self.t_tr.master, self.t_ng.master,
                                                                self.t_ris.master, self.t_cf.master)
         bar = ttk.Frame(self.tab_cf)
@@ -571,12 +571,14 @@ class App(tk.Tk):
         righe = []
         if self.confronto:
             c = self.confronto
-            righe += [('nuovo', a.get('cpu'), a.get('number'), a.get('instance'), '', ' / '.join(report.all_texts(a)))
+            righe += [('nuovo', a.get('cpu'), a.get('number'), a.get('instance'), '', '', ' / '.join(report.all_texts(a)))
                       for a in c['nuovi']]
-            righe += [('tolto', a.get('cpu'), a.get('number'), a.get('instance'), ' / '.join(report.all_texts(a)), '')
+            righe += [('tolto', a.get('cpu'), a.get('number'), a.get('instance'), '', ' / '.join(report.all_texts(a)), '')
                       for a in c['tolti']]
-            righe += [('cambiato', n.get('cpu'), n.get('number'), n.get('instance'), ' / '.join(report.all_texts(o)),
-                       ' / '.join(report.all_texts(n))) for o, n in c['cambiati']]
+            righe += [('cambiato', n.get('cpu'), n.get('number'), n.get('instance'),
+                       report.diff_testi(report.all_texts(o), report.all_texts(n)).replace('\n', '   '),
+                       ' / '.join(report.all_texts(o)), ' / '.join(report.all_texts(n)))
+                      for o, n in c['cambiati']]
         self.t_cf.riempi(righe)
         self.nb.tab(self.tab_cf, text='Confronto (%d)' % len(righe) if self.confronto else 'Confronto')
 
