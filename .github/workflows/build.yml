@@ -30,7 +30,7 @@ jobs:
         run: python -c "import estrattore.app, estrattore.report, estrattore.zap21_alarms; from estrattore import report; assert report._dizionario('it') is not None"
 
       - name: Crea l'exe
-        run: pyinstaller --onefile --windowed --name EstrattoreAllarmi --collect-submodules estrattore --collect-data spellchecker avvia.py
+        run: pyinstaller --onefile --windowed --name EstrattoreAllarmi --icon estrattore/icona.ico --add-data "estrattore/icona.ico;estrattore" --add-data "estrattore/icona.png;estrattore" --collect-submodules estrattore --collect-data spellchecker avvia.py
 
       - uses: actions/upload-artifact@v5
         with:

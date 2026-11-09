@@ -166,9 +166,22 @@ class Tabella(ttk.Frame):
 
 
 class App(tk.Tk):
+    def _icona(self):
+        """icona della finestra (barra del titolo e barra delle applicazioni); se manca resta quella predefinita"""
+        base = getattr(sys, '_MEIPASS', os.path.dirname(os.path.abspath(__file__)))
+        try:
+            if os.name == 'nt':
+                self.iconbitmap(default=os.path.join(base, 'estrattore' if hasattr(sys, '_MEIPASS') else '', 'icona.ico'))
+            else:
+                self._img_icona = tk.PhotoImage(file=os.path.join(base, 'estrattore' if hasattr(sys, '_MEIPASS') else '', 'icona.png'))
+                self.iconphoto(True, self._img_icona)
+        except Exception:
+            pass
+
     def __init__(self):
         super().__init__()
         self.title(TITOLO)
+        self._icona()
         self.geometry('1250x760')
         self.minsize(900, 500)
         self.ris = None
