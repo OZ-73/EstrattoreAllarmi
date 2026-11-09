@@ -1638,9 +1638,12 @@ def _net_number(owner, pos):
 def _location(chain, cur, an, cpu_obj=None):
     """percorso nel programma per trovare l'istanza: [dict(blocco, rete, istanza)] dal livello piu' alto"""
     out = []
+    senza_rete = not (an and an.get('pos') is not None and cur)
     try:
         for el in chain or []:
-            if len(el) > 3 and el[2] and el[1]:
+            # senza la rete del Program_Alarm (elemento di array richiamato in un ciclo FOR, es. Servizi) il percorso
+            # si ferma al blocco chiamante: anche la chiamata senza parametri collegati (Servizi_DB) e' un livello
+            if len(el) > 3 and el[2] and (el[1] or (senza_rete and el[3] and id(el[1]) in CALL_NET)):
                 pos = CALL_NET.get(id(el[1]))
                 ow_ = DOVE_OWNER.get(id(el[1]), el[2])
                 n, tot = _net_number(ow_, pos) if pos is not None else (None, 0)
@@ -1660,6 +1663,17 @@ def _location(chain, cur, an, cpu_obj=None):
             out.append(dict(blocco=an.get('owner') or cur, rete=n if tot > 1 else None,
                             istanza=an.get('inst') or 'Program_Alarm', tipo='Program_Alarm',
                             unita=u_, cartelle=cart_))
+        elif cur and not str(cur).startswith('blocco#') and chain and chain[-1][0] == cur:
+            # rete del Program_Alarm non registrata (elemento di array richiamato in un ciclo FOR, es. Servizi):
+            # l'istanza e' comunque dentro il blocco richiamato, di cui si mostra il percorso (senza numero di rete)
+            E_ = DB_CTX.get('E')
+            u_, cart_ = None, []
+            ps_ = sorted(NETWORKS.get(cur) or ())
+            if E_ is not None and ps_:
+                q_ = next((q for q in ps_ if cpu_obj is not None and block_cont(E_, q) == cpu_obj), ps_[0])
+                u_, cart_ = block_location(E_, q_)
+            out.append(dict(blocco=cur, rete=None, istanza=(an or {}).get('inst') or 'Program_Alarm',
+                            tipo='Program_Alarm', unita=u_, cartelle=cart_))
     except Exception:
         pass
     return out
