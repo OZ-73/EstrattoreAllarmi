@@ -862,6 +862,34 @@ def parse_project_languages(E):
                 res = dict(active=r[0x18], reference=(res or {}).get('reference') or (r.get(0x40) or [None])[0],
                            editing=(res or {}).get('editing') or (r.get(0x3e) or [None])[0],
                            source='biblioteca di progetto')
+    if res and res['source'] == 'biblioteca di progetto':
+        # progetti convertiti (.zap17): ne' il record del progetto ne' quello della biblioteca hanno l'elenco completo
+        # (la biblioteca puo' avere solo la lingua base). Gli altri oggetti del progetto (dispositivi, testi) portano
+        # l'elenco delle lingue attive: vale quello piu' ricorrente tra i gruppi di riferimenti che contengono la lingua
+        # base (almeno 5 volte e con piu' lingue di quelle gia' trovate)
+        grp, cur_, ult = [], [], None
+        for x in CREF_RE.finditer(E):
+            i = U32.unpack(x.group(2))[0]
+            if i not in cul:
+                continue
+            if cur_ and x.start() - ult > 400:
+                grp.append(cur_)
+                cur_ = []
+            cur_.append((x.group(1)[0], cul[i]))
+            ult = x.start()
+        if cur_:
+            grp.append(cur_)
+        freq = {}
+        for g_ in grp:
+            att = frozenset(l for t_, l in g_ if t_ == 0x18)
+            if res['reference'] in att and len(att) > len(res['active']):
+                freq[att] = freq.get(att, 0) + 1
+        if freq:
+            cand = [k_ for k_ in freq if freq[k_] >= 5]
+            best = max(cand, key=lambda k_: (len(k_), freq[k_])) if cand else None
+            if best:
+                res['active'] = sorted(best, key=lambda l: (l != res['reference'], l))
+                res['source'] = 'oggetti del progetto (elenco piu\' ricorrente)'
     if res and res['reference'] and res['reference'] not in res['active']:
         res['active'].insert(0, res['reference'])
     return res if res and res['active'] else None
