@@ -862,7 +862,7 @@ def parse_project_languages(E):
                 res = dict(active=r[0x18], reference=(res or {}).get('reference') or (r.get(0x40) or [None])[0],
                            editing=(res or {}).get('editing') or (r.get(0x3e) or [None])[0],
                            source='biblioteca di progetto')
-    if res and res['source'] == 'biblioteca di progetto':
+    if res and res['source'] == 'biblioteca di progetto' and len(res['active']) <= 1:
         # progetti convertiti (.zap17): ne' il record del progetto ne' quello della biblioteca hanno l'elenco completo
         # (la biblioteca puo' avere solo la lingua base). Gli altri oggetti del progetto (dispositivi, testi) portano
         # l'elenco delle lingue attive: vale quello piu' ricorrente tra i gruppi di riferimenti che contengono la lingua
@@ -882,7 +882,11 @@ def parse_project_languages(E):
         freq = {}
         for g_ in grp:
             att = frozenset(l for t_, l in g_ if t_ == 0x18)
-            if res['reference'] in att and len(att) > len(res['active']):
+            # solo gruppi con la stessa lingua di riferimento e di editing del progetto (i gruppi delle librerie globali
+            # hanno altre lingue di editing: i loro elenchi non sono quelli del progetto)
+            if (res['reference'] in att and len(att) > len(res['active'])
+                    and {l for t_, l in g_ if t_ == 0x40} <= {res['reference']}
+                    and {l for t_, l in g_ if t_ == 0x3e} <= {res.get('editing') or res['reference']}):
                 freq[att] = freq.get(att, 0) + 1
         if freq:
             cand = [k_ for k_ in freq if freq[k_] >= 5]
