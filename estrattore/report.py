@@ -47,9 +47,13 @@ CATEGORIES = [
      lambda w: w.startswith('versioni diverse del blocco')),
     ('non_collegato', 'Parametro non collegato o valore non determinato', 1, None),
     ('nomi', 'Nome del sensore e posizione non concordano', 2, lambda w: w.startswith('nomi')),
+    ('named_assente', 'Named value con valore assente nell\'elenco di testi associato', 1, None),
+    ('named_alias', 'Named value diversi con lo stesso valore (alias: segnare verificato se voluto)', 2, None),
+    ('named_testo', 'Nome del named value e testo dell\'elenco non concordano', 2, None),
     ('rete_non_trovata', 'Rete dell\'allarme non trovata: testo da verificare in TIA', 2,
      lambda w: w.startswith('rete Program_Alarm') and 'non trovata' in w),
 ]
+NAMED_KEY = 'None|None|@named'      # chiave dei controlli di progetto (named value), compatibile con verificati.json
 CAT_BY_CODE = {c[0]: c for c in CATEGORIES}
 GRAVITA = {1: 'Errore probabile', 2: 'Da verificare', 3: 'Informativo'}
 
@@ -339,6 +343,15 @@ class Risultato(object):
                                 avviso=testo, verificato=bool(v), nota=(v or {}).get('nota') or '',
                                 chiave=alarm_key(a), dove=dove(a),
                                 parola=testo.split('«')[1].split('»')[0] if code == 'ortografia' else None))
+        # coerenza tra tipi named value e elenchi di testi (non legata a un allarme: chiave di progetto)
+        for n in self.data.get('named_check') or []:
+            code = 'named_' + n['esito']
+            v = verificati.get(NAMED_KEY, {}).get(n['avviso'])
+            out.append(dict(gravita=CAT_BY_CODE[code][2], categoria=CAT_BY_CODE[code][1], codice=code, cpu=None,
+                            numero=n.get('valore') if n['esito'] != 'alias' else None, istanza=n['nome'], db=None,
+                            avviso=n['avviso'], verificato=bool(v), nota=(v or {}).get('nota') or '',
+                            chiave=NAMED_KEY, dove='Named value %s' % n['tipo'] +
+                            (' / elenco %s' % n['elenco'] if n.get('elenco') else ''), parola=None))
         out.sort(key=lambda c: (c['verificato'], c['gravita'], c['cpu'] or '', c['numero'] or 0))
         return out
 
