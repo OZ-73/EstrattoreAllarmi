@@ -1195,6 +1195,17 @@ def _scl_value(chain, level, name, notes=None, depth=0):
         v = ev(recs, level, name)
         if v is not None:
             return v
+    # numero ricavato da GetSymbolName(#Param, -6) con Param = elemento d'array globale (St[n]): si usa l'indice
+    if (fb in GSN_INPUTS and '.' not in name and not os.environ.get('ZNOSYMIDX') and SCL_ASSIGNS.get((fb, base))
+            and name_derived(fb, base)):
+        for pin_ in sorted(GSN_INPUTS.get(fb, ())):
+            a_ = args.get(pin_)
+            if a_ and a_.get('sym') and '[' in a_['sym']:
+                n_ = index_from_instance_name('', [a_['sym']])
+                if n_ is not None:
+                    if notes is not None:
+                        notes.append('%s = indice di %s (ricavato dal nome del simbolo)' % (name, a_['sym']))
+                    return n_
     # variabile ricavata dal nome dell'istanza (GetSymbolName/GetInstanceName + stringhe) -> indice [n]
     if (fb in GETINST and CURRENT.get('index') is not None and SCL_ASSIGNS.get((fb, base))
             and not (depth == 0 and 'string' in (CURRENT.get('sd_fmt') or '').lower())
@@ -2754,6 +2765,8 @@ def _unesc(s):
 def parse_ident_docs(E):
     """Ritorna lista di gruppi; ogni gruppo = {rid: entry}. Un nuovo gruppo inizia quando un RID si ripete."""
     groups, cur, curset = [], {}, set()
+    GROUP_POS[:] = []
+    curpos = None
     for m in IDENT_RE.finditer(E):
         try:
             root = ET.fromstring(b'<r>' + _noxmlns(m.group(0)) + b'</r>')
@@ -2791,6 +2804,7 @@ def parse_ident_docs(E):
                 except ValueError:
                     e['ssd_ao'] = None
                 e['ridi'] = [a.get('RIDI') or None for a in el.iter('AO')]   # RID dell'indice di ogni livello
+                e['pathfull'] = [(a_.get('N'), a_.get('RIDI') or None) for a_ in el.iter('AO') if a_.get('N')]
             if e['kind'] in ('LiteralConstant', 'NamedValue', 'GlobalConstant', 'UserConstant'):
                 cb = el.find('.//CB')
                 if cb is not None:
@@ -2803,14 +2817,33 @@ def parse_ident_docs(E):
             continue
         rids = {e['rid'] for e in entries}
         if rids & curset:
+            _risolvi_indici(cur)
             groups.append(cur)
-            cur, curset = {}, set()
+            GROUP_POS.append(curpos)
+            cur, curset, curpos = {}, set(), None
+        if curpos is None:
+            curpos = m.start()
         for e in entries:
             cur[e['rid']] = e
         curset |= rids
     if cur:
+        _risolvi_indici(cur)
         groups.append(cur)
+        GROUP_POS.append(curpos)
     return groups
+
+
+GROUP_POS = []      # posizione nel file del primo documento identificatori di ogni gruppo
+
+
+def _risolvi_indici(grp):
+    """valore dell'indice costante di ogni livello array (RIDI) nella tabella identificatori della voce stessa"""
+    for e in grp.values():
+        pf = e.get('pathfull')
+        if pf and any(r for _, r in pf):
+            e['idxvals'] = [str(grp[int(r)]['value']).strip("'") if r and r.isdigit() and int(r) in grp
+                            and grp[int(r)].get('kind') in ('LiteralConstant', 'NamedValue', 'GlobalConstant', 'UserConstant')
+                            and grp[int(r)].get('value') is not None else None for _, r in pf]
 
 
 def block_heads(E, limit=None):
@@ -3079,7 +3112,7 @@ def doc_parent_ids(E, pos):
     return [v for v in (U32.unpack(x)[0] for x in re.findall(rb'\x10\x22\x00(....)', hdr, re.S)) if v]
 
 
-def operand_text(e):
+def operand_text(e, g=None):
     if e is None:
         return dict(kind='none', text='(non collegato)')
     k = e['kind']
@@ -3095,7 +3128,15 @@ def operand_text(e):
         return dict(kind='const', text=e.get('name') or str(e.get('value')), value=e.get('value'),
                     ctype=e.get('ctype'), constname=e.get('name'))
     if k == 'GlobalAccess':
-        return dict(kind='global', text='.'.join(e['path']))
+        d_ = dict(kind='global', text='.'.join(e['path']))
+        if g is not None and any(r_ for _, r_ in e.get('pathfull') or ()):
+            # simbolo con gli indici costanti degli array (DBr_Impianto.FL1.Stazione.St[3])
+            parts_ = []
+            ivs_ = e.get('idxvals') or [None] * len(e['pathfull'])
+            for (n_, r_), v_ in zip(e['pathfull'], ivs_):
+                parts_.append(n_ + ('[%s]' % v_ if v_ is not None else ''))
+            d_['sym'] = '.'.join(parts_)
+        return d_
     if k == 'InterfaceAccess':
         return dict(kind='local', text='.'.join(e['path']))
     if k == 'MultInstAccess':
@@ -3131,6 +3172,7 @@ def find_group(groups, pairs):
         for nid in {c[0] for c in e['cs'] if c[1] == u0}:
             ok = True
             exact = {r0: e}
+            own = 1
             for rid, uid in pairs[1:]:
                 found = False
                 for j in sorted(range(max(0, gi - WIN), min(len(groups), gi + WIN + 1)), key=lambda j: abs(j - gi)):
@@ -3138,6 +3180,8 @@ def find_group(groups, pairs):
                     if e2 is not None and any(c[0] == nid and c[1] == uid for c in e2['cs']):
                         found = True
                         exact[rid] = e2
+                        if j == gi:
+                            own += 1
                         break
                 if not found:
                     ok = False
@@ -3147,12 +3191,18 @@ def find_group(groups, pairs):
                 # con lo stesso RID (es. Comipont, zona Lavoro: RID 36/43 presi dal blocco F M_SEND)
                 v_ = _view(groups, gi)
                 v_.update(exact)
-                res.append((v_, nid))
-                FIND_GI.append(gi)
-    return res
+                res.append((own, gi, v_, nid))
+    # piu' gruppi compatibili (stessa rete copiata in blocchi diversi con gli stessi RID/UId): prima quello che
+    # trova tutte le voci nel proprio gruppo (le altre arrivano da gruppi vicini = voci di un altro blocco)
+    if not os.environ.get('ZNOOWN'):
+        res.sort(key=lambda t: -t[0])
+    FIND_GI[:] = [t[1] for t in res]
+    FIND_FULL[0] = sum(1 for t in res if t[0] == len(pairs))
+    return [(t[2], t[3]) for t in res]
 
 
 FIND_GI = []
+FIND_FULL = [0]      # quanti candidati trovano tutte le voci nel proprio gruppo
 
 
 _ORD_ROW = re.compile(rb'\x4d\x20\x02\x00\x16\x10\x22\x00(....)\x00\x00\x00\x00', re.S)
@@ -3234,7 +3284,7 @@ def net_order(E):
 
 def parse_flgnets(E, groups, heads):
     """calls: lista di dict(owner, callee, inst, args{pin: operando})"""
-    calls, items, alts_ = [], [], []
+    calls, items, alts_, full_ = [], [], [], []
     ordn = net_order(E)
     for m in FLG_RE.finditer(E):
         x = _noxmlns(m.group(0))
@@ -3269,13 +3319,15 @@ def parse_flgnets(E, groups, heads):
         cand = find_group(groups, pairs)
         if not cand:
             continue
-        g, nid = cand[0]
-        items.append((pos, owner, FIND_GI[0] if FIND_GI else None, parts, wires, byuid, g, nid))
+        k0 = 0
+        g, nid = cand[k0]
+        items.append((pos, owner, FIND_GI[k0] if FIND_GI else None, parts, wires, byuid, g, nid))
         alts_.append(list(zip(list(FIND_GI), cand)))
+        full_.append(FIND_FULL[0])
     # tabella ambigua (piu' gruppi compatibili): si sceglie quella delle reti vicine non ambigue
     for k_ in range(len(items)):
-        if len(alts_[k_]) < 2:
-            continue
+        if len(alts_[k_]) < 2 or (full_[k_] == 1 and not os.environ.get('ZNOFULL')):
+            continue        # una sola tabella ha tutte le voci: e' quella giusta
         gis = [gi for gi, _ in alts_[k_]]
         near = None
         for d_ in range(1, 40):
@@ -3302,6 +3354,12 @@ def parse_flgnets(E, groups, heads):
         if it[1] and it[2] in og and og[it[2]].get(it[1], 0) == 1 and len(og[it[2]]) > 1:
             dom = max(og[it[2]], key=lambda o_: og[it[2]][o_])
             if dom != it[1] and og[it[2]][dom] >= 5:
+                items[k_] = (it[0], dom,) + it[2:]
+                continue
+            # soglia ridotta: la rete precede subito la prima rete del blocco dominante nella stessa tabella
+            nx_ = items[k_ + 1] if k_ + 1 < len(items) else None
+            if (dom != it[1] and og[it[2]][dom] >= 2 and nx_ is not None and nx_[1] == dom and nx_[2] == it[2]
+                    and not os.environ.get('ZNOOWN2')):
                 items[k_] = (it[0], dom,) + it[2:]
                 continue
         if it[1] is not None and str(it[1]).startswith('blocco#') and it[2] in og and len(og[it[2]]) == 1:
@@ -3367,7 +3425,7 @@ def parse_flgnets(E, groups, heads):
                 if t is None or t[0] != 'ORef':
                     continue
                 ent = g.get(int(t[1])) if t[1] is not None else None
-                args[pin] = operand_text(ent)
+                args[pin] = operand_text(ent, g)
             for (o_, p_, u_, pin_), v_ in KOP_CONST_PINS.items():
                 if o_ == owner and p_ == pos and u_ == uid and pin_ not in args:
                     args[pin_] = dict(kind='const', text='FALSE', value='FALSE', lit='FALSE', constpin=True)
