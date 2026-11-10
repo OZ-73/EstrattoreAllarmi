@@ -778,6 +778,11 @@ def parse_plc_names(E, cont_ids):
                 if len(x.group(2)) == x.group(1)[0] - 1:
                     nm = x.group(2).decode()
                     cnt[nm] = cnt.get(nm, 0) + 1
+        # costanti e versioni ripetute vicino al riferimento (es. 'W#16#4302' = Config di un PosEV, 'V0.3.0') non sono nomi
+        # di CPU: si scartano; se restano nomi che iniziano con PLC/CPU, valgono solo quelli
+        cnt = {k_: v_ for k_, v_ in cnt.items() if not re.search(r'#|^[A-Za-z]?\d+(\.\d+)+$|^V\d', k_) and len(k_) >= 3}
+        if any(re.match(r'(?i)(plc|cpu)', k_) for k_ in cnt):
+            cnt = {k_: v_ for k_, v_ in cnt.items() if re.match(r'(?i)(plc|cpu)', k_)}
         if cnt:
             names[cid] = max(cnt, key=lambda k_: cnt[k_])
         else:
