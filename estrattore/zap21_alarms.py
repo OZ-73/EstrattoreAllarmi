@@ -523,7 +523,7 @@ def servizi_used(groups):
 
 def check_named_values(E, tlists, tl_names, base_lc):
     """Coerenza tra i tipi "named value" (numeri di istanza con nome, es. Inst_PosEV) e gli elenchi di testi.
-    Gli elenchi non possono usare i named come valori: i numeri devono coincidere a mano.
+    Gli elenchi non possono usare i named come valori: i numeri devono coincidere a mano (segno compreso).
     [dict(tipo, elenco, nome, valore, esito, avviso)]; esito: assente | testo | alias.
     Dei tipi si conoscono solo i membri usati nel codice."""
     nv = {}
@@ -542,11 +542,10 @@ def check_named_values(E, tlists, tl_names, base_lc):
         return sum(1 for v in vals if any(a <= v <= b for a, b, *_ in tlists[lid]))
 
     def testo(lid, v):
-        # tipi con verso (EV, assi): il segno e' il verso, l'elenco usa il valore assoluto
-        for vv in (v, abs(v)):
-            for a, b, tx, per in tlists[lid]:
-                if a <= vv <= b:
-                    return (per.get(base_lc) if base_lc in per else tx) or tx or ''
+        # il numero di istanza deve coincidere nell'elenco anche come segno
+        for a, b, tx, per in tlists[lid]:
+            if a <= v <= b:
+                return (per.get(base_lc) if base_lc in per else tx) or tx or ''
         return None
 
     def parole(s_):
@@ -554,6 +553,8 @@ def check_named_values(E, tlists, tl_names, base_lc):
     out = []
     for t, vals in sorted(bytype.items()):
         lid = None
+        if not t.lower().startswith('inst_'):
+            continue        # i tipi (Type_PosEV...) sono standard di libreria: si controllano solo i numeri di istanza
         pre, _, rest = t.partition('_')
         if not rest:
             pre, rest = '', t
