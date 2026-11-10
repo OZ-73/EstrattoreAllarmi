@@ -521,6 +521,73 @@ def servizi_used(groups):
     return used
 
 
+def check_named_values(E, tlists, tl_names, base_lc):
+    """Coerenza tra i tipi "named value" (numeri di istanza con nome, es. Inst_PosEV) e gli elenchi di testi.
+    Gli elenchi non possono usare i named come valori: i numeri devono coincidere a mano.
+    [dict(tipo, elenco, nome, valore, esito, avviso)]; esito: assente | testo | alias.
+    Dei tipi si conoscono solo i membri usati nel codice."""
+    nv = {}
+    for m in re.finditer(rb'<NamedValue><ID N="([^"]+)"[^>]*>(.{0,900}?)</NamedValue>', E, re.S):
+        v = re.search(rb'<CB [^>]*? V="(-?\d+)"', m.group(2))
+        t = re.search(rb'<NVCD NVT="([^"]+)"', m.group(2))
+        if v and t:
+            nv[(t.group(1).decode('utf-8', 'replace'), m.group(1).decode('utf-8', 'replace'))] = int(v.group(1))
+    bytype = {}
+    for (t, n), v in nv.items():
+        bytype.setdefault(t, {})[n] = v
+    ids_by_name = {k.lower(): v for k, v in tl_names.items()}
+    name_of = {v: k for k, v in tl_names.items()}
+
+    def cover(lid, vals):
+        return sum(1 for v in vals if any(a <= v <= b for a, b, *_ in tlists[lid]))
+
+    def testo(lid, v):
+        for a, b, tx, per in tlists[lid]:
+            if a <= v <= b:
+                return (per.get(base_lc) if base_lc in per else tx) or tx or ''
+        return None
+
+    def parole(s_):
+        return [p.lower() for p in re.findall(r'[^\W\d_]+', s_)]
+    out = []
+    for t, vals in sorted(bytype.items()):
+        lid = None
+        pre, _, rest = t.partition('_')
+        if not rest:
+            pre, rest = '', t
+        # convenzione dei nomi: Inst_X -> Instances_X, Type_X -> X_Tipi / Types_X (altri tipi: nessun elenco associato)
+        conv = {'inst': ('instances_%s', 'istanze_%s'), 'type': ('%s_tipi', 'types_%s', '%s_types', 'tipi_%s')}
+        for pat in conv.get(pre.lower(), ()):
+            if (pat % rest).lower() in ids_by_name:
+                lid = ids_by_name[(pat % rest).lower()]
+                break
+        # nomi diversi con lo stesso valore (alias): avviso come fa TIA, da segnare come verificato
+        per_val = {}
+        for n, v in vals.items():
+            per_val.setdefault(v, []).append(n)
+        for v, ns in sorted(per_val.items()):
+            if len(ns) > 1:
+                out.append(dict(tipo=t, elenco=name_of.get(lid), nome=', '.join(sorted(ns)), valore=v, esito='alias',
+                                avviso='Named value del tipo %s con lo stesso valore %d: %s' % (t, v, ', '.join(sorted(ns)))))
+        if lid is None:
+            continue
+        el = name_of.get(lid) or str(lid)
+        for n, v in sorted(vals.items(), key=lambda x: x[1]):
+            tx = testo(lid, v)
+            if tx is None:
+                out.append(dict(tipo=t, elenco=el, nome=n, valore=v, esito='assente',
+                                avviso='Named value %s.%s = %d: valore assente nell\'elenco di testi %s' % (t, n, v, el)))
+                continue
+            toks = [x.lower() for x in re.findall(r'[A-Z][a-z]*|[a-z]+|\d+', n)]
+            toks = [x for x in toks if len(x) >= 2 and not x.isdigit()]
+            ws = parole(tx)
+            if toks and not any(w.startswith(x) or x.startswith(w) and len(w) >= 3 for x in toks for w in ws):
+                out.append(dict(tipo=t, elenco=el, nome=n, valore=v, esito='testo',
+                                avviso='Named value %s.%s = %d: il testo dell\'elenco %s («%s») non sembra concordare col nome'
+                                       % (t, n, v, el, tx.strip())))
+    return out
+
+
 def textlist_names(E, tlists):
     """{nome elenco: id}: il record dell'elenco (intestazione ff + 32 byte + .. <id>) e' seguito dal nome
     con prefisso di lunghezza. Serve quando il testo dell'allarme cita un ID vecchio dell'elenco
@@ -2743,7 +2810,8 @@ def extract(path):
                                   plang['source'] if plang else 'testi (lingue del progetto non trovate)'),
                 editing_language=lang_name(plang['editing']) if plang and plang.get('editing') else None,
                 inactive_text_languages=[lang_name(l) for l in sorted(text_lcids - proj_lcids)],
-                costanti=dict(COSTANTI), alarms=out)
+                costanti=dict(COSTANTI), named_check=check_named_values(E, tlists, tl_names, proj_base),
+                alarms=out)
 
 
 # =========================================================================== modello di chiamate
