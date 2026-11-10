@@ -1024,6 +1024,90 @@ def name_derived(block, var, depth=0):
     return False
 
 
+ALL_CALLS = []      # tutte le chiamate del progetto (per risalire ai parametri IN/OUT passati come riferimento)
+
+
+def _pri_da_chiamata(chain, level, inst, member, depth):
+    """Membro `member` della struttura PRI statica di un'istanza (es. PosEV EV_Hirth, PRI.NrIstanza): non e' scritta
+    dal blocco ne' dal suo chiamante diretto, ma da un altro blocco (es. Tavola) al quale il chiamante passa
+    `<istanza>.PRI` come parametro IN/OUT (equivale a un riferimento). Si cerca quella chiamata e si valuta
+    l'assegnazione SCL `<parametro>.<membro>` nel blocco chiamato, con gli argomenti di quella chiamata (es. NrFL)."""
+    caller = chain[level][2]
+    key = _norm_name(inst) + '.PRI'
+    for c in ALL_CALLS:
+        if c['owner'] != caller or c['callee'] in ('Program_Alarm', 'MOVE'):
+            continue
+        for par, a in (c['args'] or {}).items():
+            if not (isinstance(a, dict) and a.get('kind') == 'local' and _norm_name(a.get('text') or '') == key):
+                continue
+            recs = SCL_ASSIGNS.get((c['callee'], '%s.%s' % (par, member)))
+            if not recs:
+                continue
+            recs = [r for r in recs if not r['cond']] or recs
+            if len(recs) > 6:
+                continue
+            syn = list(chain[:level]) + [(c['callee'], c['args'], caller, c.get('inst'))]
+            memo_old = CURRENT.get('memo')
+            CURRENT['memo'] = {}
+            try:
+                vals = {scl_eval(r['rhs'], lambda v: scl_value(syn, level, v, None, depth + 1)) for r in recs}
+            finally:
+                CURRENT['memo'] = memo_old
+            vals.discard(None)
+            if len(vals) == 1:
+                return vals.pop()
+    return None
+
+
+def _catena_verso(blocco, d=0):
+    """catena di chiamate (dal blocco radice) fino a `blocco`, se il blocco e' richiamato in un solo punto"""
+    if d > 8:
+        return None
+    cs = [c for c in ALL_CALLS if c['callee'] == blocco and c['callee'] not in ('Program_Alarm', 'MOVE')]
+    if not cs:
+        return []
+    if len({id(c['args']) for c in cs}) > 1 and len({(c['owner'], c.get('inst')) for c in cs}) > 1:
+        return None
+    c = cs[0]
+    su = _catena_verso(c['owner'], d + 1)
+    if su is None:
+        return None
+    return su + [(blocco, c['args'], c['owner'], c.get('inst'))]
+
+
+def _scl_da_globale(G, rest, depth):
+    """Membro `rest` di un dato globale G (es. DB_Impianto.FL1.Tavola.Stato.NrFL) scritto da un altro blocco che riceve
+    G come parametro IN/OUT (es. Tavola: Interfaccia.Stato.NrFL := NrFL): si valuta quell'assegnazione SCL con gli
+    argomenti della chiamata che passa proprio G."""
+    for c in ALL_CALLS:
+        if c['callee'] in ('Program_Alarm', 'MOVE'):
+            continue
+        for par, a in (c['args'] or {}).items():
+            if not (isinstance(a, dict) and a.get('kind') == 'global' and _norm_name(a.get('text') or '') == G):
+                continue
+            recs = SCL_ASSIGNS.get((c['callee'], par + rest))
+            if not recs:
+                continue
+            recs = [r for r in recs if not r['cond']] or recs
+            if len(recs) > 6:
+                continue
+            su = _catena_verso(c['owner'])
+            if su is None:
+                continue
+            syn = su + [(c['callee'], c['args'], c['owner'], c.get('inst'))]
+            lvl = len(syn) - 1
+            memo_old = CURRENT.get('memo')
+            CURRENT['memo'] = {}
+            try:
+                vals = {scl_eval(r['rhs'], lambda v: scl_value(syn, lvl, v, None, depth + 1)) for r in recs}
+            finally:
+                CURRENT['memo'] = memo_old
+            vals.discard(None)
+            if len(vals) == 1:
+                return vals.pop()
+    return None
+
+
 def scl_value(chain, level, name, notes=None, depth=0):
     """Valore costante di una variabile `name` vista dal blocco chain[level], cercandola:
     1) tra gli argomenti della chiamata del blocco (e risalendo); 2) tra le assegnazioni SCL nel blocco;
@@ -1052,6 +1136,9 @@ def _scl_value(chain, level, name, notes=None, depth=0):
             return scl_const(str(a['value']))
         if a['kind'] == 'local':
             return scl_value(chain, level - 1, a['text'], notes, depth + 1)
+        if a['kind'] == 'global' and name != base and is_runtime_db((a.get('text') or '').split('.')[0]) \
+                and not os.environ.get('ZNOPRILINK'):
+            return _scl_da_globale(_norm_name(a['text']), name[len(base):], depth)
         return None
 
     def ev(recs, lvl, label):
@@ -1101,6 +1188,8 @@ def _scl_value(chain, level, name, notes=None, depth=0):
                 recs = cand
         if recs:
             return ev(recs, level - 1, tgt)
+    if inst and level >= 1 and name.startswith('PRI.') and not os.environ.get('ZNOPRILINK'):
+        return _pri_da_chiamata(chain, level, inst, name[4:], depth)
     return None
 
 
@@ -1829,6 +1918,7 @@ def extract(path):
                 if fi_.get('textlist') and not tlists.get(fi_.get('textlist_id')) and tl_names.get(fi_['textlist']):
                     fi_['textlist_id'] = tl_names[fi_['textlist']]      # ID vecchio: elenco cercato per nome
 
+    ALL_CALLS[:] = calls
     by_db, fb_of_db, multi, alarm_nets, assigns = {}, {}, {}, {}, {}
     multi_all = []
     for c in calls:
