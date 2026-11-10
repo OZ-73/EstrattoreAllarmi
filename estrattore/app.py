@@ -254,6 +254,8 @@ class App(tk.Tk):
                              ordini={'Classe': [('A\u2192Z', nat, False), ('Z\u2192A', nat, True),
                                                 ('priorità alta prima', prio, True),
                                                 ('priorità bassa prima', prio, False)]})
+        # ordine predefinito: priorita' alta prima (Classe), poi testo in ordine alfabetico
+        self.t_all.prim, self.t_all.sec = ('Classe', 2), ('Testo', 0)
         self.t_all.pack(fill='both', expand=True)
         self.nb.add(f, text='Allarmi')
         self.tab_all = f
