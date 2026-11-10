@@ -542,9 +542,11 @@ def check_named_values(E, tlists, tl_names, base_lc):
         return sum(1 for v in vals if any(a <= v <= b for a, b, *_ in tlists[lid]))
 
     def testo(lid, v):
-        for a, b, tx, per in tlists[lid]:
-            if a <= v <= b:
-                return (per.get(base_lc) if base_lc in per else tx) or tx or ''
+        # tipi con verso (EV, assi): il segno e' il verso, l'elenco usa il valore assoluto
+        for vv in (v, abs(v)):
+            for a, b, tx, per in tlists[lid]:
+                if a <= vv <= b:
+                    return (per.get(base_lc) if base_lc in per else tx) or tx or ''
         return None
 
     def parole(s_):
