@@ -937,7 +937,11 @@ def parse_project_languages(E):
                 res = dict(active=r[0x18], reference=(res or {}).get('reference') or (r.get(0x40) or [None])[0],
                            editing=(res or {}).get('editing') or (r.get(0x3e) or [None])[0],
                            source='biblioteca di progetto')
-    if res and res['source'] == 'biblioteca di progetto' and len(res['active']) <= 1:
+    m_ext = re.search(r'\.zap(\d+)$', SRC_PATH[0].lower())
+    # solo progetti convertiti da versioni vecchie (.zap17 o precedenti): in quelli piu' recenti la biblioteca di
+    # progetto e' attendibile (Comipont: solo italiano attivo, ma restano riferimenti alle lingue disattivate)
+    if (res and res['source'] == 'biblioteca di progetto' and len(res['active']) <= 1
+            and (not m_ext or int(m_ext.group(1)) <= 17 or os.environ.get('ZLINGUEOLD'))):
         # progetti convertiti (.zap17): ne' il record del progetto ne' quello della biblioteca hanno l'elenco completo
         # (la biblioteca puo' avere solo la lingua base). Gli altri oggetti del progetto (dispositivi, testi) portano
         # l'elenco delle lingue attive: vale quello piu' ricorrente tra i gruppi di riferimenti che contengono la lingua
@@ -1999,7 +2003,11 @@ def lang_name(lc):
     return LCID_NAMES.get(lc, '0x%04x' % lc)
 
 
+SRC_PATH = ['']
+
+
 def extract(path):
+    SRC_PATH[0] = path or ''
     QUESTIONS.clear()
     AMBIGUI.clear()
     COSTANTI.clear()
