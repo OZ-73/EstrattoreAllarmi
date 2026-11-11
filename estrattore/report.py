@@ -699,7 +699,7 @@ def _sheet(wb, title, headers, widths, rows, fills=None, nota=None):
     return ws
 
 
-def esporta_excel(path, ris, lingue, verificati=None, confronto=None, progetto='', file_regole=()):
+def esporta_excel(path, ris, lingue, verificati=None, confronto=None, progetto='', file_regole=(), ordine=None):
     """Elenco per la documentazione + controlli + traduzioni + non generati + riserve (+ confronto)"""
     wb = Workbook()
     info = wb.active
@@ -727,7 +727,7 @@ def esporta_excel(path, ris, lingue, verificati=None, confronto=None, progetto='
 
     # elenco per la documentazione: una riga per variante
     key = lambda a: (a.get('cpu') or '', a.get('number') or 0)
-    rows = []
+    rows, vista, extra = [], [], []
     for a in sorted(ris.documentati, key=key):
         vs = a.get('variants') or [dict(text=a.get('text'), texts_by_language=a.get('texts_by_language') or {})]
         for v in vs:
@@ -736,6 +736,11 @@ def esporta_excel(path, ris, lingue, verificati=None, confronto=None, progetto='
                          'sì' if a.get('ack') else ('no' if a.get('ack') is not None else '')]
                         + [tl.get(l) if tl.get(l) is not None else ('' if l in tl else (v.get('text') if l == a.get('base_language') else ''))
                            for l in lingue] + [a.get('instance'), dove(a)])
+            vista.append((a.get('cpu'), a.get('number'), a.get('class_name'), v.get('text'), a.get('instance'), dove(a)))
+            extra.append(dict(prio=a.get('priority') or 0))
+    if ordine:
+        # stesso ordinamento scelto nella scheda Allarmi dell'app
+        rows = [rows[i] for i in ordine(vista, extra)]
     _sheet(wb, 'Allarmi', ['CPU', 'N°', 'Classe', 'Conferma'] + ['Testo %s' % l for l in lingue]
            + ['Istanza (riferimento)', 'Dove (CPU, unit/cartelle/blocco, istanza)'],
            [12, 7, 18, 9] + [70] * len(lingue) + [40, 70], rows,

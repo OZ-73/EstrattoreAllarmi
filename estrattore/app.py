@@ -76,6 +76,8 @@ class Tabella(ttk.Frame):
         self.righe, self.extra = [], []
         self.prim = None            # (colonna, indice del modo): chiave principale (colonne con modi propri)
         self.sec = None             # (colonna, indice del modo): chiave secondaria
+        self.pre = None             # (colonna, indice del modo): chiave davanti a tutte (es. CPU)
+        self.pre_col = None         # colonna che controlla la chiave 'pre' (clic: crescente, decrescente, nessuna)
         self._tip, self._tip_key, self._tip_job = None, None, None
         self.tv.bind('<Motion>', self._muovi, add='+')
         self.tv.bind('<Leave>', lambda e: self._nascondi(), add='+')
@@ -136,13 +138,17 @@ class Tabella(ttk.Frame):
         for i, r in enumerate(self.righe):
             self.tv.insert('', 'end', iid=str(i), values=[('' if v is None else v) for v in r],
                            tags=(tags[i],) if tags and tags[i] else ())
-        if self.prim or self.sec:
+        if self.prim or self.sec or self.pre:
             self._applica()
 
     def ordina(self, col):
         """Le colonne con modi propri (es. Classe) sono la chiave principale: il ciclo dei clic e' A-Z, Z-A, ... e
         infine 'nessuno'. Le altre colonne ordinano dentro il gruppo scelto (chiave secondaria)."""
-        if col in self.ordini:
+        if col == self.pre_col:
+            n = len(self.modi(col)) + 1
+            m = (self.pre[1] + 1) % n if self.pre else 0
+            self.pre = (col, m) if m < n - 1 else None
+        elif col in self.ordini:
             n = len(self.modi(col)) + 1                       # +1: nessun ordine principale
             m = (self.prim[1] + 1) % n if self.prim and self.prim[0] == col else 0
             self.prim = (col, m) if m < n - 1 else None
@@ -151,18 +157,24 @@ class Tabella(ttk.Frame):
                         if self.sec and self.sec[0] == col else (col, 0))
         self._applica()
 
-    def _applica(self):
-        chiavi = [k for k in (self.sec, self.prim) if k]      # prima la secondaria: l'ordinamento e' stabile
-        ordine = list(range(len(self.righe)))
-        for col, m in chiavi:
+    def ordine_di(self, righe, extra):
+        """indici delle righe nell'ordine scelto (stesse chiavi usate per la tabella: serve anche all'esportazione)"""
+        ordine = list(range(len(righe)))
+        for col, m in [k for k in (self.sec, self.prim, self.pre) if k]:   # prima la meno importante (ordinamento stabile)
             etichetta, chiave, inv = self.modi(col)[m]
-            ordine.sort(key=lambda i: chiave(self.righe[i], self.extra[i]), reverse=inv)
+            ordine.sort(key=lambda i: chiave(righe[i], extra[i]), reverse=inv)
+        return ordine
+
+    def _applica(self):
+        ordine = self.ordine_di(self.righe, self.extra)
         for pos, i in enumerate(ordine):
             self.tv.move(str(i), '', pos)
         for c in self.colonne:
             t = c
             if self.prim and self.prim[0] == c:
                 t = '%s  1\u00b0 %s' % (c, self.modi(c)[self.prim[1]][0]) if self.sec else '%s  %s' % (c, self.modi(c)[self.prim[1]][0])
+            elif self.pre and self.pre[0] == c:
+                t = '%s  %s' % (c, self.modi(c)[self.pre[1]][0])
             elif self.sec and self.sec[0] == c:
                 t = '%s  %s%s' % (c, '2\u00b0 ' if self.prim else '', self.modi(c)[self.sec[1]][0])
             self.tv.heading(c, text=t)
@@ -254,8 +266,9 @@ class App(tk.Tk):
                              ordini={'Classe': [('A\u2192Z', nat, False), ('Z\u2192A', nat, True),
                                                 ('priorità alta prima', prio, True),
                                                 ('priorità bassa prima', prio, False)]})
-        # ordine predefinito: priorita' alta prima (Classe), poi testo in ordine alfabetico
-        self.t_all.prim, self.t_all.sec = ('Classe', 2), ('Testo', 0)
+        # ordine predefinito: CPU, poi priorita' alta prima (Classe), poi testo in ordine alfabetico (clic su N° = per numero)
+        self.t_all.pre_col = 'CPU'
+        self.t_all.pre, self.t_all.prim, self.t_all.sec = ('CPU', 0), ('Classe', 2), ('Testo', 0)
         self.t_all.pack(fill='both', expand=True)
         self.nb.add(f, text='Allarmi')
         self.tab_all = f
@@ -1026,7 +1039,8 @@ class App(tk.Tk):
             return
         try:
             report.esporta_excel(p, self.ris, self.lingue() or self.ris.languages, self.verificati,
-                                 self.confronto, progetto=os.path.basename(self.zap), file_regole=self.file_regole)
+                                 self.confronto, progetto=os.path.basename(self.zap), file_regole=self.file_regole,
+                                 ordine=self.t_all.ordine_di)
         except PermissionError:
             messagebox.showerror(TITOLO, 'Il file è aperto in Excel: chiudilo e riprova.')
             return
